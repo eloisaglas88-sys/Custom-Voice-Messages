@@ -1,7 +1,8 @@
 {
   "name": "Custom Voice Messages Plus",
-  "description": "أرسل أي ملف صوتي كرسالة صوتية أصلية، مع خيار تسمية الملف",
+  "description": "Send any audio file as a native voice message, with optional file name",
   "authors": [{ "name": "You" }],
   "main": "index.js",
+  "hash": "v1",
   "vendetta": { "icon": "ic_audio" }
 }
