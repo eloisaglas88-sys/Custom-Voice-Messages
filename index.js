@@ -8,8 +8,12 @@
   const { showToast } = vendetta.ui.toasts;
   const { useProxy } = vendetta.storage;
   const storage = vendetta.plugin.storage;
-  const { ScrollView, View } = RN;
+  const { ScrollView, View, Pressable, Image, Text } = RN;
+  const { patcher } = vendetta;
   const h = React.createElement;
+  const unpatches = [];
+  let patchTimer = null;
+  let patchedName = null;
 
   const VOICE_FLAG = 1 << 13; // IS_VOICE_MESSAGE
 
@@ -155,13 +159,41 @@
     return ts ? dur / ts : 0;
   }
 
+  function durationWebm(b) {
+    const lim = Math.min(b.length, 8192);
+    let scale = 1000000;
+    for (let i = 0; i < lim - 12; i++) {
+      if (b[i] === 0x2a && b[i + 1] === 0xd7 && b[i + 2] === 0xb1) {
+        const sz = b[i + 3] & 0x7f;
+        let v = 0;
+        for (let k = 0; k < sz; k++) v = v * 256 + b[i + 4 + k];
+        if (v) scale = v;
+        break;
+      }
+    }
+    for (let i = 0; i < lim - 12; i++) {
+      if (b[i] === 0x44 && b[i + 1] === 0x89) {
+        const sz = b[i + 2] & 0x7f;
+        if (sz !== 4 && sz !== 8) continue;
+        const dv = new DataView(b.buffer, b.byteOffset + i + 3, sz);
+        const val = sz === 4 ? dv.getFloat32(0) : dv.getFloat64(0);
+        return (val * scale) / 1e9;
+      }
+    }
+    return 0;
+  }
+
   function getDuration(b) {
     try {
       let d = 0;
       if (find(b, "OggS", 0, 4) === 0) d = durationOgg(b);
       else if (find(b, "RIFF", 0, 4) === 0) d = durationWav(b);
+      else if (b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3) d = durationWebm(b);
       else if (find(b, "ftyp", 0, 16) >= 0) d = durationMp4(b);
-      else d = durationMp3(b);
+      else {
+        d = durationMp3(b);
+        if (!d) d = durationMp4(b);
+      }
       return isFinite(d) && d > 0 ? d : 0;
     } catch (e) {
       return 0;
@@ -203,7 +235,7 @@
   }
 
   async function pickAudio() {
-    const AUDIO = ["audio/*"];
+    const AUDIO = ["audio/*", "video/*"];
     const dp = findByProps("pickSingle", "types") || findByProps("pickSingle") || findByProps("pick", "types");
     if (dp) {
       try {
@@ -235,13 +267,16 @@
     const ext = (file.name.match(/\.[A-Za-z0-9]+$/) || [""])[0];
     const clean = name.trim();
 
+    const isVideo = /^video/.test(file.type || "") || /^\.(mp4|mov|m4v|3gp|webm|mkv)$/i.test(ext);
+    // الفيديو يُرسل كصوت: حاوية mp4 -> m4a ، غيرها -> ogg
+    const outExt = isVideo ? (/^\.(mp4|mov|m4v|3gp)$/i.test(ext) ? ".m4a" : ".ogg") : ext;
     const filename = asVoice
       ? "voice-message.ogg"
-      : clean.toLowerCase().endsWith(ext.toLowerCase()) ? clean : clean + ext;
+      : clean.toLowerCase().endsWith(outExt.toLowerCase()) ? clean : clean + outExt;
 
     const blob = await (await fetch(file.uri)).blob();
     const size = blob.size || file.size || 0;
-    const mime = asVoice ? "audio/ogg" : (file.type || blob.type || "audio/mpeg");
+    const mime = asVoice ? "audio/ogg" : isVideo ? (outExt === ".m4a" ? "audio/mp4" : "audio/ogg") : (file.type || blob.type || "audio/mpeg");
 
     // 1) طلب رابط الرفع
     const slot = await RestAPI.post({
@@ -273,13 +308,140 @@
     await RestAPI.post({ url: `/channels/${channelId}/messages`, body });
   }
 
-  // ---------------- الواجهة ----------------
+  // ---------------- تحليل الملف (مشترك) ----------------
+  async function prepare(picked) {
+    try {
+      const blob = await (await fetch(picked.uri)).blob();
+      picked.size = blob.size || picked.size;
+      if (picked.size && picked.size < 30 * 1024 * 1024) {
+        const bytes = await blobToBytes(blob);
+        picked.duration = getDuration(bytes);
+        picked.waveform = makeWaveform(bytes);
+      }
+    } catch (e) {
+      toast("تعذّر تحليل الملف");
+    }
+    return picked;
+  }
+
   function fmtDur(s) {
     if (!s) return "غير معروفة";
     const m = Math.floor(s / 60), r = Math.floor(s % 60);
     return m + ":" + String(r).padStart(2, "0");
   }
 
+  // ---------------- زر شريط الكتابة ----------------
+  async function runFlow() {
+    if (!storage.enabled) return toast("الإضافة معطّلة (Enable)");
+    let picked;
+    try {
+      picked = await pickAudio();
+    } catch (e) {
+      return toast(e && e.message === "NO_PICKER" ? "لم أجد أداة اختيار الملفات" : "فشل اختيار الملف");
+    }
+    if (!picked) return;
+    toast("جاري تحليل الملف...");
+    const file = await prepare(picked);
+    const name = (storage.name || "").trim();
+
+    const doSend = async () => {
+      try {
+        await sendAudio(file, name);
+        toast("تم الإرسال");
+      } catch (e) {
+        toast("فشل الإرسال: " + (e && e.message ? e.message : e));
+      }
+    };
+
+    const alerts = vendetta.ui.alerts;
+    if (alerts && alerts.showConfirmationAlert) {
+      alerts.showConfirmationAlert({
+        title: "إرسال كرسالة صوتية",
+        content: file.name + "  •  " + fmtDur(file.duration) + "\n" +
+          (name ? "الاسم: " + name : "بدون اسم (رسالة صوتية أصلية)"),
+        confirmText: "إرسال",
+        cancelText: "إلغاء",
+        onConfirm: doSend
+      });
+    } else {
+      doSend();
+    }
+  }
+
+  function getIconId() {
+    const names = ["ic_audio", "ic_mic", "ic_mic_24px", "ic_voice", "ic_headset"];
+    for (const n of names) {
+      try {
+        const id = vendetta.ui.assets.getAssetIDByName(n);
+        if (id) return id;
+      } catch (e) {}
+    }
+    return null;
+  }
+
+  function MediaButton() {
+    const icon = getIconId();
+    return h(
+      Pressable,
+      { onPress: runFlow, hitSlop: 8, style: { paddingHorizontal: 6, justifyContent: "center", alignItems: "center" } },
+      icon
+        ? h(Image, { source: icon, style: { width: 24, height: 24, tintColor: "#B5BAC1" } })
+        : h(Text, { style: { fontSize: 20 } }, "🎙")
+    );
+  }
+
+  function inject(ret) {
+    try {
+      if (!storage.enabled || !storage.showButton || !ret || !ret.props) return ret;
+      const ch = ret.props.children;
+      const list = Array.isArray(ch) ? ch : ch == null ? [] : [ch];
+      if (list.some((c) => c && c.key === "cvmp-btn")) return ret;
+      return React.cloneElement(ret, undefined, ...list, h(MediaButton, { key: "cvmp-btn" }));
+    } catch (e) {
+      return ret;
+    }
+  }
+
+  function scanModules(patch) {
+    const found = [];
+    const mods = vendetta.metro.modules ?? globalThis.modules ?? {};
+    for (const id in mods) {
+      try {
+        const exp = mods[id]?.publicModule?.exports;
+        if (!exp || typeof exp !== "object") continue;
+        const fn = exp.default;
+        if (typeof fn !== "function") continue;
+        const name = fn.displayName || fn.name || "";
+        if (!/ChatInput/i.test(name)) continue;
+        found.push(id + ":" + name);
+        if (patch && !patchedName && name === "ChatInputActions") {
+          unpatches.push(patcher.after("default", exp, (args, ret) => inject(ret)));
+          patchedName = name;
+        }
+      } catch (e) {}
+    }
+    return found;
+  }
+
+  function tryPatch() {
+    if (patchedName) return;
+    try {
+      const mod = findByName("ChatInputActions", false);
+      if (mod && typeof mod.default === "function") {
+        unpatches.push(patcher.after("default", mod, (args, ret) => inject(ret)));
+        patchedName = "ChatInputActions";
+        return;
+      }
+    } catch (e) {}
+    scanModules(true);
+  }
+
+  function copyText(text) {
+    const cb = vendetta.metro.common.clipboard ?? findByProps("setString") ?? RN.Clipboard;
+    cb.setString(text);
+  }
+
+  // ---------------- الواجهة ----------------
   function Settings() {
     useProxy(storage);
     const [file, setFile] = React.useState(null);
@@ -289,17 +451,7 @@
 
     const analyze = async (picked) => {
       setBusy(true);
-      try {
-        const blob = await (await fetch(picked.uri)).blob();
-        picked.size = blob.size || picked.size;
-        if (picked.size && picked.size < 30 * 1024 * 1024) {
-          const bytes = await blobToBytes(blob);
-          picked.duration = getDuration(bytes);
-          picked.waveform = makeWaveform(bytes);
-        }
-      } catch (e) {
-        toast("تعذّر تحليل الملف");
-      }
+      await prepare(picked);
       setFile({ ...picked });
       setBusy(false);
     };
@@ -342,6 +494,13 @@
           onValueChange: (v) => { storage.enabled = v; }
         }),
         h(FormDivider),
+        h(FormSwitchRow, {
+          label: "Show chat bar button",
+          subLabel: "زر في شريط الكتابة لاختيار صوت أو فيديو وإرساله كرسالة صوتية (يلزم إعادة فتح المحادثة)",
+          value: storage.showButton !== false,
+          onValueChange: (v) => { storage.showButton = v; }
+        }),
+        h(FormDivider),
         h(FormInput, {
           title: "Name",
           placeholder: "اكتب اسم الملف (اختياري)",
@@ -351,7 +510,7 @@
         h(FormText, { style: { paddingHorizontal: 16, paddingBottom: 8 } },
           "فارغ = رسالة صوتية أصلية بدون اسم. مكتوب = يظهر الاسم فوق المشغّل."),
         h(FormDivider),
-        h(FormRow, { label: file ? "Select Another Audio" : "Select Audio", onPress: busy ? undefined : onSelect }),
+        h(FormRow, { label: file ? "Select Another Audio / Video" : "Select Audio / Video", onPress: busy ? undefined : onSelect }),
         h(FormRow, {
           label: "Selected Audio",
           subLabel: file ? file.name + "  •  " + fmtDur(file.duration) : "لم يتم اختيار ملف"
@@ -365,7 +524,17 @@
         }),
         h(FormRow, { label: "تحميل المسار اليدوي", onPress: busy ? undefined : onManual }),
         h(FormDivider),
-        h(FormRow, { label: busy ? "جاري العمل..." : "Send Voice Message", onPress: busy ? undefined : onSend })
+        h(FormRow, { label: busy ? "جاري العمل..." : "Send Voice Message", onPress: busy ? undefined : onSend }),
+        h(FormDivider),
+        h(FormRow, {
+          label: "Scan chat input names (تشخيص)",
+          subLabel: patchedName ? "تم ربط الزر بـ " + patchedName : "لم يُربط الزر بعد",
+          onPress: () => {
+            const found = scanModules(true);
+            try { copyText(found.join("\n") || "none"); } catch (e) {}
+            toast("وُجد " + found.length + " (تم النسخ)");
+          }
+        })
       ),
       h(View, { style: { height: 40 } })
     );
@@ -375,8 +544,25 @@
     onLoad() {
       if (storage.enabled === undefined) storage.enabled = true;
       if (storage.name === undefined) storage.name = "";
+      if (storage.showButton === undefined) storage.showButton = true;
+      let tries = 0;
+      const run = () => {
+        tryPatch();
+        if (patchedName || ++tries >= 40) {
+          clearInterval(patchTimer);
+          patchTimer = null;
+        }
+      };
+      run();
+      if (!patchedName) patchTimer = setInterval(run, 3000);
     },
-    onUnload() {},
+    onUnload() {
+      if (patchTimer) clearInterval(patchTimer);
+      patchTimer = null;
+      for (const un of unpatches) { try { un(); } catch (e) {} }
+      unpatches.length = 0;
+      patchedName = null;
+    },
     settings: Settings
   };
 })()
