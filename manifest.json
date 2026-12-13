@@ -3,6 +3,6 @@
   "description": "Copy bio, download avatar and banner, and jump to the first message, chat tools and privacy.",
   "authors": [{ "name": "me" }],
   "main": "index.js",
-  "hash": "v6",
+  "hash": "v8",
   "vendetta": { "icon": "ic_message_copy" }
 }
