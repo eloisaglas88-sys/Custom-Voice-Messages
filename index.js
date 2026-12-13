@@ -207,7 +207,7 @@
           icon: Row.Icon && icon ? React.createElement(Row.Icon, { source: icon }) : undefined,
           onPress,
         });
-      const rows = [make("firstmessage", "Firstmessage", () => jump(message))];
+      const rows = [make("firstmessage", "First Message", () => jump(message))];
       messageRows(message).forEach(([label, action]) => {
         rows.push(make(label, label, () => {
           try { sheets.hideActionSheet(); } catch (e) {}
@@ -305,7 +305,7 @@
     const top = (map) =>
       [...map].sort((a, b) => b[1] - a[1]).slice(0, 5)
         .map(([k, n]) => k + "  ×" + n).join("\n") || "لا يوجد";
-    show("إحصائيات المحادثة",
+    show("Chat Stats",
       "الرسائل المحمّلة: " + list.length +
       "\n\nأكثر الكلمات:\n" + top(words) +
       "\n\nأكثر الإيموجي:\n" + top(emojis));
@@ -327,7 +327,7 @@
   }
 
   function fileInfo(files) {
-    show("معلومات الملف", files.map((f) => {
+    show("File Info", files.map((f) => {
       const type = f.content_type ?? f.contentType;
       const ext = String(f.filename ?? "").split(".").pop();
       return (f.filename ?? "ملف") +
@@ -473,6 +473,219 @@
     show("الوقت بين الرسالتين", duration(diff));
   }
 
+  // ===== أدوات v9 =====
+  const myId = () => findByStoreName("UserStore")?.getCurrentUser?.()?.id;
+  const nameOf = (u) => u?.globalName ?? u?.username ?? "?";
+  const channelOf = (m) => m.channel_id ?? m.channelId;
+  const draftOf = (channelId) =>
+    String(findByStoreName("DraftStore")?.getDraft?.(channelId, 0) ?? "").trim();
+
+  function loaded(channelId) {
+    const store = findByStoreName("MessageStore")?.getMessages?.(channelId);
+    return [...(store?.toArray?.() ?? store?._array ?? [])]
+      .sort((a, b) => idTime(a.id) - idTime(b.id));
+  }
+
+  // --- Chat Balance ---
+  const GAP = 6 * 3600000;
+
+  function balance(list) {
+    const people = new Map();
+    let prev = null;
+    list.forEach((m) => {
+      const id = m.author?.id;
+      if (!id) return;
+      const p = people.get(id) ?? { name: nameOf(m.author), sent: 0, starts: 0, waits: 0, total: 0 };
+      people.set(id, p);
+      p.sent++;
+      const gap = prev ? idTime(m.id) - idTime(prev.id) : Infinity;
+      if (gap > GAP) {
+        if (prev) p.starts++;
+      } else if (prev.author.id !== id) {
+        p.waits++;
+        p.total += gap;
+      }
+      prev = m;
+    });
+    return [...people.values()].sort((a, b) => b.sent - a.sent);
+  }
+
+  function chatBalance(channelId) {
+    const list = loaded(channelId);
+    const text = balance(list).slice(0, 6).map((p) =>
+      p.name +
+      "\nالرسائل: " + p.sent + " (" + Math.round((p.sent / list.length) * 100) + "%)" +
+      "\nبدأ الكلام: " + p.starts +
+      "\nمتوسط الرد: " + (p.waits ? duration(p.total / p.waits) : "لا يوجد")
+    ).join("\n\n");
+    show("Chat Balance", "من " + list.length + " رسالة محمّلة\n\n" + (text || "لا توجد رسائل"));
+  }
+
+  // --- Reply Wait ---
+  function replyWait(channelId) {
+    const list = loaded(channelId);
+    const me = myId();
+    let i = list.length - 1;
+    while (i >= 0 && list[i].author?.id !== me) i--;
+    if (i < 0) return show("Reply Wait", "لا توجد رسالة لك ضمن الرسائل المحمّلة");
+    const mine = idTime(list[i].id);
+    const reply = list.slice(i + 1).find((m) => m.author?.id !== me);
+    show("Reply Wait", reply
+      ? "رد " + nameOf(reply.author) + " على آخر رسالة لك بعد " + duration(idTime(reply.id) - mine)
+      : "لا يوجد رد على آخر رسالة لك منذ " + duration(Date.now() - mine));
+  }
+
+  // --- Fact Check ---
+  function factCheck(message) {
+    const text = String(message.content ?? "").replace(/<a?:\w+:\d+>|<[@#][!&]?\d+>/g, " ").trim();
+    if (!text) return toast("لا يوجد نص في هذه الرسالة");
+    Linking.openURL("https://www.google.com/search?q=" + encodeURIComponent(Array.from(text).slice(0, 250).join("")));
+  }
+
+  // --- Link Checker ---
+  const OFFICIAL = [
+    "discord.com", "discord.gg", "discord.gift", "discord.new", "discord.media",
+    "discordapp.com", "discordapp.net", "discordstatus.com",
+    "steampowered.com", "steamcommunity.com", "steamstatic.com",
+  ];
+  const SHORTENERS = ["bit.ly", "tinyurl.com", "t.co", "is.gd", "cutt.ly", "rb.gy", "goo.gl", "shorturl.at"];
+
+  function hostOf(url) {
+    const authority = String(url).replace(/^https?:\/\//i, "").split(/[\/?#\\]/)[0];
+    return authority.split("@").pop().split(":")[0].toLowerCase().replace(/\.$/, "");
+  }
+
+  function distance(a, b) {
+    let row = Array.from({ length: b.length + 1 }, (_, i) => i);
+    for (let i = 1; i <= a.length; i++) {
+      const next = [i];
+      for (let j = 1; j <= b.length; j++) {
+        next[j] = Math.min(next[j - 1] + 1, row[j] + 1, row[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      }
+      row = next;
+    }
+    return row[b.length];
+  }
+
+  function checkLink(url, label) {
+    const host = hostOf(url);
+    const official = OFFICIAL.some((d) => host === d || host.endsWith("." + d));
+    const warnings = [];
+    if (/^https?:\/\/[^\/?#]*@/i.test(url)) warnings.push("يحتوي @ لإخفاء العنوان الحقيقي");
+    if (/[^\x00-\x7F]|(^|\.)xn--/.test(host)) warnings.push("أحرف غير لاتينية قد تقلّد موقعاً آخر");
+    if (!official) {
+      const plain = host.replace(/0/g, "o").replace(/1/g, "l").replace(/rn/g, "m").replace(/-/g, "");
+      const parts = host.replace(/-/g, "").split(/\./).slice(0, -1);
+      const close = parts.some((p) =>
+        ["discord", "discordapp", "steamcommunity", "steampowered"].some((b) => distance(p, b) <= 2));
+      if (/discord|steam|nitro/.test(plain) || close) warnings.push("ليس موقعاً رسمياً ويبدو أنه يقلّد Discord أو Steam");
+      if (SHORTENERS.includes(host)) warnings.push("رابط مختصر، وجهته مخفية");
+    }
+    const shown = String(label ?? "").match(/(?:https?:\/\/)?((?:[\w-]+\.)+[a-z]{2,})/i);
+    if (shown && shown[1].toLowerCase() !== host) warnings.push("النص يعرض " + shown[1] + " لكن الرابط يذهب إلى غيره");
+    return { host, official, warnings };
+  }
+
+  function findLinks(content) {
+    const out = [];
+    const rest = String(content ?? "").replace(
+      /\[([^\]]*)\]\(\s*<?(https?:\/\/[^\s)>]+)>?[^)]*\)/gi,
+      (_, label, url) => { out.push({ url, label }); return " "; }
+    );
+    (rest.match(/https?:\/\/[^\s<>()]+/gi) ?? []).forEach((url) => out.push({ url }));
+    return out;
+  }
+
+  function linkCheck(message) {
+    const embeds = (message.embeds ?? []).map((e) => e.url).filter(Boolean);
+    let links = findLinks(message.content);
+    if (!links.length) links = embeds.map((url) => ({ url }));
+    if (!links.length) return toast("لا توجد روابط في هذه الرسالة");
+    show("Link Checker", links.map(({ url, label }) => {
+      const r = checkLink(url, label);
+      const verdict = r.warnings.length
+        ? "⚠️ " + r.warnings.join("\n⚠️ ")
+        : r.official ? "✅ نطاق رسمي" : "لم تظهر علامات واضحة، وهذا لا يضمن أنه آمن";
+      return "الموقع: " + r.host + "\n" + url + "\n" + verdict;
+    }).join("\n\n"));
+  }
+
+  // --- Resume Here ---
+  function setMarker(message) {
+    const channelId = channelOf(message);
+    const guildId = findByStoreName("ChannelStore")?.getChannel?.(channelId)?.guild_id ?? "@me";
+    storage.markers = { ...storage.markers, [channelId]: { channelId, guildId, messageId: message.id } };
+    toast("تم وضع العلامة هنا");
+  }
+
+  // --- Keyword Alerts ---
+  function watchWords(message) {
+    const added = draftOf(channelOf(message)).split(/[,،\n]/).map((w) => w.trim()).filter((w) => w.length > 1);
+    if (added.length) {
+      storage.words = [...new Set([...(storage.words ?? []), ...added])];
+      return toast("أضيفت: " + added.join("، "));
+    }
+    ReactNative.Alert.alert(
+      "Keyword Alerts",
+      "اسمك يُراقب تلقائياً.\nكلماتك: " + ((storage.words ?? []).join("، ") || "لا يوجد") +
+        "\n\nللإضافة اكتب الكلمة في مربع الرسائل دون إرسال ثم اضغط الخيار.",
+      [{ text: "مسح كلماتي", onPress: () => { storage.words = []; } }, { text: "إغلاق" }]
+    );
+  }
+
+  function matchWord(content, words) {
+    const text = " " + String(content ?? "").toLowerCase() + " ";
+    return words.find((w) => {
+      if (!w || w.length < 2) return false;
+      const safe = w.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      return new RegExp("[^0-9a-z_\\u0621-\\u065F]" + safe + "[^0-9a-z_\\u0621-\\u065F]").test(text);
+    });
+  }
+
+  function onMessage(event) {
+    try {
+      const m = event?.message;
+      const me = findByStoreName("UserStore")?.getCurrentUser?.();
+      if (!m || !me || event.optimistic || m.author?.id === me.id) return;
+      const word = matchWord(m.content, [me.username, me.globalName, ...(storage.words ?? [])]);
+      if (word) toast(nameOf({ globalName: m.author?.global_name, username: m.author?.username }) +
+        " ذكر «" + word + "»: " + String(m.content).slice(0, 60));
+    } catch (e) {}
+  }
+
+  function keywordFeature() {
+    const flux = metro.common.FluxDispatcher;
+    if (!flux?.subscribe) return;
+    flux.subscribe("MESSAGE_CREATE", onMessage);
+    extraStops.push(() => flux.unsubscribe("MESSAGE_CREATE", onMessage));
+  }
+
+  // --- User Note ---
+  function userNote(message) {
+    const id = message.author?.id;
+    if (!id) return;
+    const draft = draftOf(channelOf(message));
+    const save = (note) => {
+      const notes = { ...storage.notes };
+      if (note) notes[id] = note;
+      else delete notes[id];
+      storage.notes = notes;
+      toast((note ? "حُفظت الملاحظة" : "حُذفت الملاحظة") + "، أعد فتح المحادثة");
+    };
+    if (draft) return save(Array.from(draft).slice(0, 30).join(""));
+    const old = storage.notes?.[id];
+    if (!old) return toast("اكتب الملاحظة في مربع الرسائل دون إرسال ثم اضغط الخيار");
+    ReactNative.Alert.alert("User Note", old, [
+      { text: "حذف", onPress: () => save("") },
+      { text: "إغلاق" },
+    ]);
+  }
+
+  function addNote(m, authorId) {
+    const note = storage.notes?.[authorId ?? m?.authorId];
+    if (note && m?.username) m.username += " (" + note + ")";
+  }
+
   // ===== وضع الخصوصية =====
   function togglePrivacy() {
     storage.privacy = !storage.privacy;
@@ -514,8 +727,9 @@
       return;
     }
     extraStops.push(patcher.after("generate", RowManager.prototype, (args, row) => {
-      if (!storage.privacy) return;
-      mask(row?.message, args[0]?.message?.author?.id);
+      const authorId = args[0]?.message?.author?.id;
+      if (!storage.privacy) return addNote(row?.message, authorId);
+      mask(row?.message, authorId);
       mask(row?.message?.referencedMessage?.message);
     }));
   }
@@ -525,18 +739,27 @@
     const channelId = message.channel_id ?? message.channelId;
     const files = getFiles(message);
     const equations = findEquations(message.content);
+    const marker = storage.markers?.[channelId];
     return [
-      ["إحصائيات المحادثة", () => chatStats(channelId)],
-      ["معلومات الملف", () => files.length ? fileInfo(files) : toast("لا يوجد ملف في هذه الرسالة")],
-      ["احسب", () => equations.length ? show("الحاسبة", equations.join("\n")) : toast("لا توجد معادلة في هذه الرسالة")],
-      ["ذكّرني أرد", () => addReminder(message)],
-      [firstPick === null ? "حساب الوقت: الأولى" : "حساب الوقت: الثانية", () => pickTime(message)],
-      [storage.privacy ? "إيقاف الخصوصية" : "وضع الخصوصية", togglePrivacy],
-    ];
+      ["Chat Stats", () => chatStats(channelId)],
+      ["Chat Balance", () => chatBalance(channelId)],
+      ["Reply Wait", () => replyWait(channelId)],
+      ["File Info", () => files.length ? fileInfo(files) : toast("لا يوجد ملف في هذه الرسالة")],
+      ["Calculate", () => equations.length ? show("Calculate", equations.join("\n")) : toast("لا توجد معادلة في هذه الرسالة")],
+      ["Fact Check", () => factCheck(message)],
+      ["Link Checker", () => linkCheck(message)],
+      ["Remind Me", () => addReminder(message)],
+      ["Set Marker", () => setMarker(message)],
+      marker && ["Go to Marker", () => openMessage(marker)],
+      [firstPick === null ? "Time Between: Start" : "Time Between: End", () => pickTime(message)],
+      ["Keyword Alerts", () => watchWords(message)],
+      ["User Note", () => userNote(message)],
+      ["Privacy Mode: " + (storage.privacy ? "On" : "Off"), togglePrivacy],
+    ].filter(Boolean);
   }
 
   function startExtras() {
-    for (const start of [privacyFeature]) {
+    for (const start of [privacyFeature, keywordFeature]) {
       try { start(); } catch (e) { console.log(e); }
     }
     for (const r of storage.reminders ?? []) schedule(r);
@@ -569,7 +792,7 @@
       );
     return React.createElement(
       View, null,
-      toggle("وضع الخصوصية", !!storage.privacy, togglePrivacy)
+      toggle("Privacy Mode", !!storage.privacy, togglePrivacy)
     );
   }
 
