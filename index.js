@@ -7,6 +7,8 @@
   const STRICT = /^(User)?(Profile)?(Bio|AboutMe)(Section|Card|Content|Text)?$/;
   const LOOSE = /profile.*(bio|about|banner|avatar|header)|(banner|avatar|header).*profile/i;
   const BLUE = "#00A8FC";
+  const ATT = /voice.*message|audio.*(player|attach|message)|(player|attach).*audio|file.*(attach|embed|preview)|attach.*(file|audio|voice)/i;
+  const claimed = new Map();
   const unpatches = [];
   const extraStops = [];
   const done = new WeakSet();
@@ -17,6 +19,7 @@
   let firstPick = null;
   let stopFirstMessage = null;
   let rowCache = null;
+  let bypass = false;
 
   // ===== أدوات مشتركة =====
   function toast(msg) {
@@ -49,6 +52,15 @@
   const isDark = () => findByStoreName("ThemeStore")?.theme !== "light";
   const getSheets = () => findByProps("openLazy", "hideActionSheet");
   const isDM = (ch) => !!ch && (ch.type === 1 || ch.type === 3);
+  const idOf = (x) => (typeof x === "string" ? x : x?.id);
+  const fg = () => (isDark() ? "#F2F3F5" : "#060607");
+  const raw = (fn) => {
+    bypass = true;
+    try { return fn(); } finally { bypass = false; }
+  };
+  const emitDMs = () => { try { findByStoreName("PrivateChannelSortStore")?.emitChange?.(); } catch (e) {} };
+  const emitGuilds = () => { try { findByStoreName("SortedGuildStore")?.emitChange?.(); } catch (e) {} };
+  const guildName = (id) => findByStoreName("GuildStore")?.getGuild?.(id)?.name ?? id;
 
   function rowComp() {
     if (!rowCache) rowCache = findByProps("ActionSheetRow")?.ActionSheetRow;
@@ -100,9 +112,9 @@
   const IDS = [
     "firstMessage", "chatStats", "chatBalance", "replyWait", "fileInfo", "calculate",
     "factCheck", "linkCheck", "setMarker", "goMarker", "timeBetween", "keywordAlerts",
-    "userNote", "voiceDl", "copyFile", "readAll", "folders", "hideChat", "privacy",
-    "silentTyping", "anonFiles", "hideAttach", "noBlocked", "platform", "highlightOwn",
-    "relNotify", "manager",
+    "userNote", "voiceDl", "copyFile", "readAll", "folders", "hideChat", "servers",
+    "privacy", "silentTyping", "anonFiles", "hideAttach", "noBlocked", "platform",
+    "highlightOwn", "relNotify", "attachButtons", "manager",
   ];
   const TITLE = {
     firstMessage: "First Message", chatStats: "Chat Stats", chatBalance: "Chat Balance",
@@ -111,15 +123,17 @@
     goMarker: "Go to Marker", timeBetween: "Time Between", keywordAlerts: "Keyword Alerts",
     userNote: "User Note", voiceDl: "Voice Message Download", copyFile: "Copy File Contents",
     readAll: "Read All", folders: "Chat Folders", hideChat: "Hide Chat",
-    privacy: "Privacy Mode", silentTyping: "Silent Typing", anonFiles: "Anonymise File Names",
-    hideAttach: "Hide Attachments", noBlocked: "No Blocked Messages",
-    platform: "Platform Indicators", highlightOwn: "HighlightOwnMessages",
-    relNotify: "Relationship Notifier", manager: "Feature Manager",
+    servers: "Server Organizer", privacy: "Privacy Mode", silentTyping: "Silent Typing",
+    anonFiles: "Anonymise File Names", hideAttach: "Hide Attachments",
+    noBlocked: "No Blocked Messages", platform: "Platform Indicators",
+    highlightOwn: "HighlightOwnMessages", relNotify: "Relationship Notifier",
+    attachButtons: "Attachment Buttons", manager: "Feature Manager",
   };
   const TOGGLES = new Set([
     "privacy", "silentTyping", "anonFiles", "hideAttach", "noBlocked",
     "platform", "highlightOwn", "relNotify",
   ]);
+  const BACKGROUND = new Set(["attachButtons"]);
 
   const enabled = (id) => !storage.disabled?.[id];
   const setEnabled = (id, v) => { storage.disabled = { ...storage.disabled, [id]: !v }; };
@@ -247,6 +261,13 @@
     }
   }
 
+  function patchTarget(exp) {
+    const d = exp.default;
+    if (typeof d === "function") return { holder: exp, key: "default", fn: d };
+    if (d && typeof d === "object" && typeof d.type === "function") return { holder: d, key: "type", fn: d.type };
+    return null;
+  }
+
   function scan(patch) {
     const found = [];
     let patched = 0;
@@ -255,19 +276,79 @@
       try {
         const exp = mods[id]?.publicModule?.exports;
         if (!exp || typeof exp !== "object") continue;
-        const fn = exp.default;
-        if (typeof fn !== "function") continue;
-        const name = fn.displayName || fn.name || "";
-        if (!LOOSE.test(name) && !STRICT.test(name)) continue;
+        const t = patchTarget(exp);
+        if (!t) continue;
+        const name = t.fn.displayName || t.fn.name || "";
+        const isBio = t.key === "default" && STRICT.test(name);
+        const isAtt = !isBio && ATT.test(name);
+        if (!isBio && !isAtt && !LOOSE.test(name)) continue;
         found.push(id + ":" + name);
-        if (patch && STRICT.test(name) && !done.has(exp)) {
+        if (patch && (isBio || isAtt) && !done.has(exp)) {
           done.add(exp);
-          unpatches.push(patcher.after("default", exp, (args, ret) => addButton(args[0], ret)));
+          unpatches.push(
+            isBio
+              ? patcher.after(t.key, t.holder, (args, ret) => addButton(args[0], ret))
+              : patcher.after(t.key, t.holder, (args, ret) => addAttachmentButtons(args[0], ret, name))
+          );
           patched++;
         }
       } catch (e) {}
     }
     return { found, patched };
+  }
+
+  // ===== أزرار بجانب المرفقات (Download للفويس / Copy للملفات النصية) =====
+  const AUDIO_URL = /^https?:\/\/\S+\.(ogg|oga|opus|mp3|m4a|wav|flac)(\?\S*)?$/i;
+
+  function findAttachments(props) {
+    const out = [];
+    const seen = new Set();
+    const walk = (v, d) => {
+      if (!v || typeof v !== "object" || v.$$typeof || d > 3 || seen.has(v) || out.length >= 4) return;
+      seen.add(v);
+      const url = v.url ?? v.proxy_url ?? v.proxyURL;
+      if (typeof v.filename === "string" && typeof url === "string") {
+        out.push({
+          filename: v.filename, url, size: v.size,
+          content_type: String(v.content_type ?? v.contentType ?? ""),
+          waveform: v.waveform || v.duration_secs || v.durationSecs || null,
+        });
+        return;
+      }
+      for (const k of Object.keys(v)) {
+        let c;
+        try { c = v[k]; } catch (e) { continue; }
+        if (typeof c === "string" && AUDIO_URL.test(c) && !out.some((o) => o.url === c)) {
+          out.push({ filename: c.split("?")[0].split("/").pop(), url: c, content_type: "audio", waveform: null });
+        } else {
+          walk(c, d + 1);
+        }
+      }
+    };
+    walk(props, 0);
+    return out;
+  }
+
+  function addAttachmentButtons(props, ret, name) {
+    try {
+      if (!ret || !props || !enabled("attachButtons")) return ret;
+      const buttons = [];
+      for (const a of findAttachments(props)) {
+        if (claimed.has(a.url) && claimed.get(a.url) !== name) continue;
+        if (isAudio(a)) buttons.push(btn("Download", () => downloadAudio(a)));
+        else if (isText(a)) buttons.push(btn("Copy contents", () => copyUrlText(a)));
+        else continue;
+        claimed.set(a.url, name);
+      }
+      if (!buttons.length) return ret;
+      return React.createElement(
+        View,
+        { style: { flexDirection: "row", alignItems: "center", flexWrap: "wrap" } },
+        ret, ...buttons
+      );
+    } catch (e) {
+      return ret;
+    }
   }
 
   // ===== إحصائيات المحادثة =====
@@ -335,16 +416,18 @@
     !!(f.waveform || f.duration_secs || f.durationSecs) ||
     /\.(ogg|oga|opus|mp3|m4a|wav|flac)$/i.test(f.filename ?? "");
 
+  function downloadAudio(a) {
+    Linking.openURL(a.url)
+      .then(() => toast("فُتح الملف الصوتي، اختر التنزيل من المتصفح إن لزم"))
+      .catch(() => { copy(a.url); toast("تعذر الفتح، نُسخ الرابط"); });
+  }
+
   function voiceDownload(message) {
     const f = getFiles(message).find(isAudio);
     if (!f) return toast("لا توجد رسالة صوتية في هذه الرسالة");
     const url = furl(f);
     if (!url) return toast("رابط الملف غير موجود");
-    ReactNative.Alert.alert("Voice Message", f.filename ?? "voice-message.ogg", [
-      { text: "تنزيل", onPress: () => Linking.openURL(url).catch(() => toast("تعذر الفتح")) },
-      { text: "نسخ الرابط", onPress: () => { copy(url); toast("Link copied"); } },
-      { text: "إغلاق" },
-    ]);
+    downloadAudio({ url, filename: f.filename });
   }
 
   // ===== نسخ محتوى الملف =====
@@ -353,19 +436,23 @@
     ctype(f).startsWith("text") || /json|xml|javascript|yaml|csv/.test(ctype(f)) ||
     TEXT_EXT.test(f.filename ?? "");
 
-  async function copyFileContents(message) {
-    const files = getFiles(message);
-    const f = files.find(isText);
-    if (!f) return toast(files.length ? "هذا الملف ليس نصياً" : "لا يوجد ملف في هذه الرسالة");
+  async function copyUrlText(f) {
     if (typeof f.size === "number" && f.size > 1048576) return toast("الملف أكبر من 1MB");
     try {
-      const text = await (await fetch(furl(f))).text();
+      const text = await (await fetch(furl(f) ?? f.url)).text();
       if (!text) return toast("الملف فارغ");
       copy(text);
       toast("نُسخ " + text.length + " حرفاً");
     } catch (e) {
       toast("تعذر جلب الملف");
     }
+  }
+
+  function copyFileContents(message) {
+    const files = getFiles(message);
+    const f = files.find(isText);
+    if (!f) return toast(files.length ? "هذا الملف ليس نصياً" : "لا يوجد ملف في هذه الرسالة");
+    return copyUrlText(f);
   }
 
   // ===== تعليم الكل كمقروء =====
@@ -385,10 +472,7 @@
     Object.keys(findByStoreName("GuildStore")?.getGuilds?.() ?? {}).forEach((gid) => {
       (GC?.getChannels?.(gid)?.SELECTABLE ?? []).forEach((c) => push(c.channel?.id ?? c.id));
     });
-    const dmIds =
-      findByStoreName("PrivateChannelSortStore")?.getPrivateChannelIds?.() ??
-      (findByStoreName("ChannelStore")?.getSortedPrivateChannels?.() ?? []).map((c) => c.id);
-    dmIds.forEach(push);
+    allDMs().forEach(push);
     if (!items.length) return toast("لا توجد رسائل غير مقروءة");
     ack.bulkAck(items);
     toast("عُلّمت " + items.length + " قناة كمقروءة");
@@ -845,15 +929,43 @@
     return true;
   }
 
-  // ===== Hide Chat =====
-  function filterHidden(ret) {
-    const hidden = storage.hidden;
-    if (!Array.isArray(ret) || !hidden || !enabled("hideChat")) return ret;
-    if (!Object.keys(hidden).length) return ret;
-    return ret.filter((x) => !hidden[typeof x === "string" ? x : x?.id]);
+  // ===== المحادثات الخاصة: مجلدات + إخفاء =====
+  const DEFAULT_FOLDERS = ["أصدقاء", "عمل", "عائلة", "أخرى"];
+  const folderNames = () => [...DEFAULT_FOLDERS, ...(storage.folderNames ?? [])];
+
+  function setFolder(channelId, name) {
+    const f = { ...storage.folders };
+    if (name) f[channelId] = name;
+    else delete f[channelId];
+    storage.folders = f;
   }
 
-  function hideChatFeature() {
+  function shapeDMs(ret) {
+    if (bypass || !Array.isArray(ret)) return ret;
+    let out = ret;
+    const hidden = storage.hidden ?? {};
+    if (enabled("hideChat") && Object.keys(hidden).length) {
+      out = out.filter((x) => !hidden[idOf(x)]);
+    }
+    if (enabled("folders")) {
+      const f = storage.folders ?? {};
+      if (storage.dmFilter) {
+        out = out.filter((x) => f[idOf(x)] === storage.dmFilter);
+      } else if (storage.groupDMs) {
+        const order = folderNames();
+        const rank = (x) => {
+          const i = order.indexOf(f[idOf(x)]);
+          return i < 0 ? order.length : i;
+        };
+        out = out.map((x, i) => [x, i])
+          .sort((a, b) => rank(a[0]) - rank(b[0]) || a[1] - b[1])
+          .map((p) => p[0]);
+      }
+    }
+    return out;
+  }
+
+  function dmFeature() {
     let ok = false;
     const targets = [
       ["PrivateChannelSortStore", ["getPrivateChannelIds", "getSortedChannels"]],
@@ -864,11 +976,19 @@
       if (!store) continue;
       for (const fn of fns) {
         if (typeof store[fn] !== "function") continue;
-        extraStops.push(patcher.after(fn, store, (args, ret) => filterHidden(ret)));
+        extraStops.push(patcher.after(fn, store, (args, ret) => shapeDMs(ret)));
         ok = true;
       }
     }
     return ok;
+  }
+
+  function allDMs() {
+    return raw(() => {
+      const a = findByStoreName("PrivateChannelSortStore")?.getPrivateChannelIds?.();
+      if (Array.isArray(a)) return a.map(idOf);
+      return (findByStoreName("ChannelStore")?.getSortedPrivateChannels?.() ?? []).map(idOf);
+    });
   }
 
   function setHidden(id, v, api) {
@@ -876,20 +996,79 @@
     if (v) h[id] = true;
     else delete h[id];
     storage.hidden = h;
-    try { findByStoreName("PrivateChannelSortStore")?.emitChange?.(); } catch (e) {}
-    toast(v ? "أُخفيت، أعد فتح قائمة الرسائل" : "أُعيد إظهارها");
+    emitDMs();
+    toast(v ? "أُخفيت من القائمة" : "أُعيد إظهارها");
     api.refresh();
   }
 
-  // ===== Chat Folders =====
-  const DEFAULT_FOLDERS = ["أصدقاء", "عمل", "عائلة", "أخرى"];
-  const folderNames = () => [...DEFAULT_FOLDERS, ...(storage.folderNames ?? [])];
+  // ===== السيرفرات: تصنيف + ترتيب =====
+  const GUILD_CATS = ["ألعاب", "مجتمع", "عمل", "أخرى"];
+  const catNames = () => [...GUILD_CATS, ...(storage.guildCatNames ?? [])];
+  const catId = (name) =>
+    900000000 + Array.from(name).reduce((a, c) => (a * 31 + c.charCodeAt(0)) % 1000000, 7);
+  const keyOf = (f) =>
+    f.__cat ? "cat:" + f.__cat : f.folderId != null ? "folder:" + f.folderId : f.guildIds[0];
+  const itemTitle = (f) =>
+    f.__cat ?? f.folderName ?? (f.folderId != null ? "مجلد (" + f.guildIds.length + ")" : guildName(f.guildIds[0]));
+  const guildConfigured = () =>
+    enabled("servers") && (Object.keys(storage.guildCats ?? {}).length > 0 || (storage.guildOrder ?? []).length > 0);
 
-  function setFolder(channelId, name) {
-    const f = { ...storage.folders };
-    if (name) f[channelId] = name;
-    else delete f[channelId];
-    storage.folders = f;
+  function shapeFolders(ret) {
+    if (bypass || !Array.isArray(ret) || !guildConfigured()) return ret;
+    const cats = storage.guildCats ?? {};
+    const order = storage.guildOrder ?? [];
+    const items = [];
+    const byCat = new Map();
+    for (const f of ret) {
+      const ids = f.guildIds ?? [];
+      const keep = ids.filter((id) => !cats[id]);
+      ids.filter((id) => cats[id]).forEach((id) => {
+        if (!byCat.has(cats[id])) byCat.set(cats[id], []);
+        byCat.get(cats[id]).push(id);
+      });
+      if (keep.length === ids.length) items.push(f);
+      else if (keep.length) items.push({ ...f, guildIds: keep });
+    }
+    for (const [name, ids] of byCat) {
+      items.push({ folderId: catId(name), folderName: name, folderColor: 5793266, guildIds: ids, __cat: name });
+    }
+    if (!order.length) return items;
+    const pos = (f) => {
+      const i = order.indexOf(keyOf(f));
+      return i < 0 ? 1e9 : i;
+    };
+    return items.map((f, i) => [f, i]).sort((a, b) => pos(a[0]) - pos(b[0]) || a[1] - b[1]).map((p) => p[0]);
+  }
+
+  function guildFeature() {
+    const S = findByStoreName("SortedGuildStore");
+    if (!S || typeof S.getGuildFolders !== "function") return false;
+    extraStops.push(patcher.after("getGuildFolders", S, (args, ret) => shapeFolders(ret)));
+    if (typeof S.getFlattenedGuildIds === "function") {
+      extraStops.push(patcher.after("getFlattenedGuildIds", S, (args, ret) => {
+        if (bypass || !guildConfigured()) return ret;
+        const shaped = S.getGuildFolders();
+        return Array.isArray(shaped) ? shaped.flatMap((f) => f.guildIds) : ret;
+      }));
+    }
+    return true;
+  }
+
+  const topItems = () => {
+    const a = findByStoreName("SortedGuildStore")?.getGuildFolders?.();
+    return Array.isArray(a) ? a : [];
+  };
+  const allGuilds = () =>
+    raw(() => findByStoreName("SortedGuildStore")?.getGuildFolders?.() ?? []).flatMap((f) => f.guildIds ?? []);
+
+  function setGuildCat(id, cat, api) {
+    const c = { ...storage.guildCats };
+    if (cat) c[id] = cat;
+    else delete c[id];
+    storage.guildCats = c;
+    emitGuilds();
+    toast(cat ? guildName(id) + " ← " + cat : "أُزيل التصنيف");
+    api.go("gcats");
   }
 
   // ===== Firstmessage =====
@@ -909,9 +1088,10 @@
 
   // ===== Toolkit Menu =====
   function rowLabel(id) {
-    if (TOGGLES.has(id)) return TITLE[id] + ": " + (flag(id) ? "On" : "Off");
-    if (id === "timeBetween") return firstPick === null ? "Time Between: Start" : "Time Between: End";
-    return TITLE[id];
+    let t = TITLE[id];
+    if (TOGGLES.has(id)) t += ": " + (flag(id) ? "On" : "Off");
+    else if (id === "timeBetween") t = firstPick === null ? "Time Between: Start" : "Time Between: End";
+    return unavailable(id) ? t + "  (غير متاحة)" : t;
   }
 
   function manage(id, api) {
@@ -925,6 +1105,7 @@
 
   function runAction(id, ctx) {
     const { message, channelId } = ctx;
+    if (!message) return toast("افتح هذه الميزة من قائمة الضغط المطوّل على رسالة");
     switch (id) {
       case "firstMessage": return jump(channelId);
       case "chatStats": return chatStats(channelId);
@@ -950,7 +1131,6 @@
       case "userNote": return userNote(message);
       case "voiceDl": return voiceDownload(message);
       case "copyFile": return copyFileContents(message);
-      case "readAll": return readAll();
     }
   }
 
@@ -958,6 +1138,7 @@
     if (id === "manager") return api.go("manager");
     if (id === "folders") return api.go("folders");
     if (id === "hideChat") return api.go("hidden");
+    if (id === "servers") return api.go("servers");
     if (TOGGLES.has(id)) {
       if (unavailable(id)) return toast(TITLE[id] + " غير متاحة في هذا الإصدار");
       setFlag(id, !flag(id));
@@ -966,7 +1147,8 @@
     }
     api.close();
     try {
-      runAction(id, ctx);
+      if (id === "readAll") readAll();
+      else runAction(id, ctx);
     } catch (e) {
       console.log(e);
       toast("تعذر تنفيذ: " + TITLE[id]);
@@ -974,7 +1156,7 @@
   }
 
   function Item({ label, sub, onPress, onLongPress, dim }) {
-    const color = dim ? "#80848E" : isDark() ? "#F2F3F5" : "#060607";
+    const color = dim ? "#80848E" : fg();
     return React.createElement(
       Pressable,
       { onPress, onLongPress, delayLongPress: 350, style: { paddingVertical: 13, paddingHorizontal: 22 } },
@@ -983,16 +1165,78 @@
     );
   }
 
-  function renderView(view, ctx, api) {
-    const item = (key, label, onPress, extra) =>
-      React.createElement(Item, { key, label, onPress, ...extra });
+  function NameInput({ placeholder, onAdd }) {
+    const [text, setText] = React.useState("");
+    return React.createElement(
+      View,
+      { style: { flexDirection: "row", alignItems: "center", paddingHorizontal: 22, paddingVertical: 8 } },
+      React.createElement(ReactNative.TextInput, {
+        value: text,
+        onChangeText: setText,
+        placeholder,
+        placeholderTextColor: "#80848E",
+        style: { flex: 1, color: fg(), borderBottomWidth: 1, borderColor: "#80848E", paddingVertical: 6, marginRight: 12 },
+      }),
+      btn("إضافة", () => {
+        const n = text.trim();
+        if (!n) return;
+        onAdd(Array.from(n).slice(0, 20).join(""));
+        setText("");
+      })
+    );
+  }
+
+  function renderView(view, ctx, api, item) {
+    const root = ctx.home ?? "menu";
+    const channelId = ctx.channelId;
     const back = (to) => item("back", "← رجوع", () => api.go(to));
+    const hint = (key, t) => item("hint:" + key, t, () => {}, { dim: true });
+    const go = (key, label, to, extra) => item(key, label, () => api.go(to), extra);
+    const dmName = (id) => chanName(chanOf(id));
     const folders = () => storage.folders ?? {};
+    const refreshDMs = () => { emitDMs(); api.refresh(); };
+    const addNamed = (label, onAdd) => {
+      if (ctx.home === "home") {
+        return React.createElement(NameInput, {
+          key: "ni:" + label, placeholder: label,
+          onAdd: (n) => { onAdd(n); api.refresh(); },
+        });
+      }
+      return item("ni:" + label, label + " (اكتب الاسم في مربع الرسائل ثم اضغط)", () => {
+        const n = Array.from(draftOf(channelId)).slice(0, 20).join("");
+        if (!n) return toast("اكتب الاسم في مربع الرسائل أولاً");
+        onAdd(n);
+        api.refresh();
+      });
+    };
+    const folderChoices = (id, backTo) => [
+      ...folderNames().map((n) => item("a:" + n, (folders()[id] === n ? "✓  " : "") + n, () => {
+        setFolder(id, n);
+        toast("أُضيفت إلى: " + n);
+        refreshDMs();
+        if (backTo) api.go(backTo);
+      })),
+      folders()[id] && item("rm", "بدون مجلد", () => {
+        setFolder(id, null);
+        refreshDMs();
+        if (backTo) api.go(backTo);
+      }),
+    ];
+
+    if (view === "home") {
+      return [
+        go("m", "Feature Manager", "manager"),
+        go("f", "Chat Folders (تنسيق المحادثات الخاصة)", "folders"),
+        go("h", "Hide Chat (المحادثات المخفية)", "hidden"),
+        go("s", "Server Organizer (تصنيف وترتيب السيرفرات)", "servers"),
+      ];
+    }
 
     if (view === "menu") {
-      const marker = storage.markers?.[ctx.channelId];
+      const marker = storage.markers?.[channelId];
       return IDS
-        .filter((id) => id === "manager" || (enabled(id) && (id !== "goMarker" || marker)))
+        .filter((id) => id === "manager" ||
+          (enabled(id) && !BACKGROUND.has(id) && (id !== "goMarker" || marker)))
         .map((id) => item(id, rowLabel(id), () => press(id, ctx, api), {
           dim: unavailable(id),
           onLongPress: () => manage(id, api),
@@ -1001,11 +1245,11 @@
 
     if (view === "manager") {
       return [
-        back("menu"),
-        item("hint", "اضغط لتبديل الميزة، أو اضغط مطولاً لاختيار On / Off", () => {}, { dim: true }),
+        back(root),
+        hint("m", "اضغط لتبديل الميزة (✓ مفعّلة / ✗ مخفية)، أو اضغط مطولاً لاختيار On / Off"),
         ...IDS.filter((id) => id !== "manager").map((id) =>
-          item(id, (enabled(id) ? "✓  " : "✗  ") + TITLE[id],
-            () => { setEnabled(id, !enabled(id)); api.refresh(); },
+          item(id, (enabled(id) ? "✓  " : "✗  ") + TITLE[id] + (unavailable(id) ? "  (غير متاحة)" : ""),
+            () => { setEnabled(id, !enabled(id)); refreshDMs(); emitGuilds(); },
             { dim: !enabled(id), onLongPress: () => manage(id, api) })),
       ];
     }
@@ -1013,111 +1257,206 @@
     if (view === "folders") {
       const count = (n) => Object.values(folders()).filter((v) => v === n).length;
       return [
-        back("menu"),
-        isDM(chanOf(ctx.channelId)) && item("assign", "إضافة هذه المحادثة إلى مجلد…", () => api.go("assign")),
-        ...folderNames().map((n) => item("f:" + n, n + "  (" + count(n) + ")", () => api.go("folder:" + n))),
-        item("new", "إنشاء مجلد باسم النص المكتوب في مربع الرسائل", () => {
-          const name = Array.from(draftOf(ctx.channelId)).slice(0, 20).join("");
-          if (!name) return toast("اكتب اسم المجلد في مربع الرسائل أولاً");
-          storage.folderNames = [...new Set([...(storage.folderNames ?? []), name])];
-          api.refresh();
+        back(root),
+        storage.dmFilter && item("clear", "◉ الفلتر الحالي: " + storage.dmFilter + " — اضغط لعرض الكل", () => {
+          storage.dmFilter = null;
+          toast("تُعرض كل المحادثات");
+          refreshDMs();
         }),
+        isDM(chanOf(channelId)) && go("assign", "إضافة هذه المحادثة إلى مجلد…", "assign"),
+        ...folderNames().map((n) => go("f:" + n, n + "  (" + count(n) + ")", "folder:" + n)),
+        go("dms", "كل المحادثات الخاصة…", "dms"),
+        item("group", "ترتيب القائمة حسب المجلدات: " + (storage.groupDMs ? "On" : "Off"), () => {
+          storage.groupDMs = !storage.groupDMs;
+          refreshDMs();
+        }),
+        addNamed("مجلد جديد", (n) => {
+          storage.folderNames = [...new Set([...(storage.folderNames ?? []), n])];
+        }),
+        avail.folders === false && hint("na", "تعديل قائمة الرسائل غير متاح في هذا الإصدار"),
       ].filter(Boolean);
     }
 
-    if (view === "assign") {
-      const cur = folders()[ctx.channelId];
-      return [
-        back("folders"),
-        ...folderNames().map((n) => item("a:" + n, (cur === n ? "✓  " : "") + n, () => {
-          setFolder(ctx.channelId, n);
-          toast("أُضيفت إلى: " + n);
-          api.go("folders");
-        })),
-        cur && item("rm", "إزالة من المجلد", () => {
-          setFolder(ctx.channelId, null);
-          toast("أُزيلت من المجلد");
-          api.go("folders");
-        }),
-      ].filter(Boolean);
-    }
+    if (view === "assign") return [back("folders"), ...folderChoices(channelId, "folders")].filter(Boolean);
 
     if (view.startsWith("folder:")) {
       const name = view.slice(7);
       const ids = Object.keys(folders()).filter((id) => folders()[id] === name);
       return [
         back("folders"),
+        item("filter",
+          storage.dmFilter === name ? "◉ يُعرض فقط هذا المجلد — اضغط لعرض الكل" : "عرض هذا المجلد فقط في قائمة الرسائل",
+          () => {
+            storage.dmFilter = storage.dmFilter === name ? null : name;
+            toast(storage.dmFilter ? "تُعرض محادثات «" + name + "» فقط" : "تُعرض كل المحادثات");
+            refreshDMs();
+          }),
         ...(ids.length
-          ? ids.map((id) => item("c:" + id, chanName(chanOf(id)), () => { api.close(); openChannel(id); }, {
+          ? ids.map((id) => item("c:" + id, dmName(id), () => { api.close(); openChannel(id); }, {
               sub: "اضغط مطولاً للإزالة من المجلد",
-              onLongPress: () => ReactNative.Alert.alert(chanName(chanOf(id)), "إزالة من «" + name + "»؟", [
-                { text: "إزالة", onPress: () => { setFolder(id, null); api.refresh(); } },
+              onLongPress: () => ReactNative.Alert.alert(dmName(id), "إزالة من «" + name + "»؟", [
+                { text: "إزالة", onPress: () => { setFolder(id, null); refreshDMs(); } },
                 { text: "إلغاء", style: "cancel" },
               ]),
             }))
-          : [item("empty", "المجلد فارغ", () => {}, { dim: true })]),
+          : [hint("empty", "المجلد فارغ")]),
       ];
+    }
+
+    if (view === "dms") {
+      const ids = allDMs().filter((id) => isDM(chanOf(id)));
+      const hidden = storage.hidden ?? {};
+      return [
+        back("folders"),
+        ...ids.map((id) => go("d:" + id,
+          dmName(id) + (folders()[id] ? "  ·  " + folders()[id] : "") + (hidden[id] ? "  (مخفية)" : ""),
+          "dm:" + id)),
+        !ids.length && hint("none", "لا توجد محادثات خاصة محمّلة بعد"),
+      ].filter(Boolean);
+    }
+
+    if (view.startsWith("dm:")) {
+      const id = view.slice(3);
+      const hid = !!(storage.hidden ?? {})[id];
+      return [
+        back("dms"),
+        hint("t", dmName(id)),
+        ...folderChoices(id, null),
+        item("hide", hid ? "إظهار في القائمة" : "إخفاء من القائمة", () => setHidden(id, !hid, api)),
+      ].filter(Boolean);
     }
 
     if (view === "hidden") {
       const ids = Object.keys(storage.hidden ?? {});
       return [
-        back("menu"),
-        isDM(chanOf(ctx.channelId)) && item("hide", "إخفاء هذه المحادثة من القائمة", () => setHidden(ctx.channelId, true, api)),
-        ...ids.map((id) => item("h:" + id, "إظهار: " + chanName(chanOf(id)), () => setHidden(id, false, api))),
-        !ids.length && item("none", "لا توجد محادثات مخفية", () => {}, { dim: true }),
+        back(root),
+        isDM(chanOf(channelId)) && item("hide", "إخفاء هذه المحادثة من القائمة", () => setHidden(channelId, true, api)),
+        ...ids.map((id) => item("h:" + id, "إظهار: " + dmName(id), () => setHidden(id, false, api))),
+        !ids.length && hint("none", "لا توجد محادثات مخفية"),
+        avail.hideChat === false && hint("na", "تعديل قائمة الرسائل غير متاح في هذا الإصدار"),
       ].filter(Boolean);
     }
-    return [];
+
+    if (view === "servers") {
+      return [
+        back(root),
+        avail.servers === false && hint("na", "تعديل قائمة السيرفرات غير متاح في هذا الإصدار"),
+        go("gc", "تصنيف السيرفرات في مجلدات", "gcats"),
+        go("go", "ترتيب قائمة السيرفرات", "gorder"),
+        addNamed("تصنيف جديد", (n) => {
+          storage.guildCatNames = [...new Set([...(storage.guildCatNames ?? []), n])];
+        }),
+        item("reset", "إعادة ضبط السيرفرات", () => {
+          storage.guildCats = {};
+          storage.guildOrder = [];
+          emitGuilds();
+          toast("أُعيد الضبط");
+          api.refresh();
+        }),
+      ].filter(Boolean);
+    }
+
+    if (view === "gcats") {
+      const cats = storage.guildCats ?? {};
+      const ids = allGuilds();
+      return [
+        back("servers"),
+        ...ids.map((id) => go("g:" + id, guildName(id) + "  ·  " + (cats[id] ?? "—"), "gcat:" + id)),
+        !ids.length && hint("none", "لا توجد سيرفرات محمّلة"),
+      ].filter(Boolean);
+    }
+
+    if (view.startsWith("gcat:")) {
+      const id = view.slice(5);
+      const cur = (storage.guildCats ?? {})[id];
+      return [
+        back("gcats"),
+        hint("t", guildName(id)),
+        ...catNames().map((n) => item("c:" + n, (cur === n ? "✓  " : "") + n, () => setGuildCat(id, n, api))),
+        cur && item("none", "بدون تصنيف", () => setGuildCat(id, null, api)),
+      ].filter(Boolean);
+    }
+
+    if (view === "gorder") {
+      const items = topItems();
+      return [
+        back("servers"),
+        ...items.map((f, i) => go("o:" + keyOf(f), (i + 1) + ".  " + itemTitle(f), "gmove:" + keyOf(f))),
+        !items.length && hint("none", "لا توجد سيرفرات محمّلة"),
+      ].filter(Boolean);
+    }
+
+    if (view.startsWith("gmove:")) {
+      const key = view.slice(6);
+      const keys = topItems().map(keyOf);
+      const i = keys.indexOf(key);
+      const move = (to) => {
+        const rest = keys.filter((k) => k !== key);
+        rest.splice(Math.max(0, Math.min(to, rest.length)), 0, key);
+        storage.guildOrder = rest;
+        emitGuilds();
+        api.refresh();
+      };
+      return [
+        back("gorder"),
+        hint("t", (i + 1) + ".  " + (topItems()[i] ? itemTitle(topItems()[i]) : key)),
+        item("up", "↑ للأعلى", () => move(i - 1)),
+        item("down", "↓ للأسفل", () => move(i + 1)),
+        item("top", "⇈ إلى البداية", () => move(0)),
+        item("end", "⇊ إلى النهاية", () => move(keys.length)),
+      ];
+    }
+
+    return [back(root)];
   }
 
-  function Toolkit({ message }) {
+  function iconEl() {
+    try {
+      const Row = rowComp();
+      const I = Row?.Icon ?? findByProps("TableRowIcon")?.TableRowIcon;
+      const src = ui.assets.getAssetIDByName("ic_arrow_up");
+      return I && src ? React.createElement(I, { source: src }) : undefined;
+    } catch (e) {
+      return undefined;
+    }
+  }
+
+  function ToolkitGroup({ message }) {
     const [, tick] = React.useReducer((x) => x + 1, 0);
     const [view, setView] = React.useState("closed");
+    const Row = rowComp();
     const ctx = { message, channelId: channelOf(message) };
     const api = {
       refresh: tick,
       go: setView,
       close: () => { try { getSheets()?.hideActionSheet(); } catch (e) {} },
     };
-    const Row = rowComp();
+    const mk = (key, label, onPress, extra) =>
+      React.createElement(Row, {
+        key, label, onPress,
+        subLabel: extra?.sub,
+        onLongPress: extra?.onLongPress,
+      });
     const opened = view !== "closed";
-    const label = "Toolkit Menu" + (opened ? "  ▾" : "");
-    const toggle = () => setView(opened ? "closed" : "menu");
-    const icon = ui.assets.getAssetIDByName("ic_arrow_up");
-    const header = Row
-      ? React.createElement(Row, {
-          key: "toolkit-header",
-          label,
-          icon: Row.Icon && icon ? React.createElement(Row.Icon, { source: icon }) : undefined,
-          onPress: toggle,
-        })
-      : React.createElement(Item, { key: "toolkit-header", label, onPress: toggle });
-    if (!opened) return header;
-    const maxHeight = Math.round((ReactNative.Dimensions?.get?.("window")?.height ?? 800) * 0.5);
-    return React.createElement(
-      View, null, header,
-      React.createElement(
-        ReactNative.ScrollView,
-        { style: { maxHeight }, nestedScrollEnabled: true },
-        ...renderView(view, ctx, api)
-      )
-    );
+    const head = React.createElement(Row, {
+      key: "toolkit-header",
+      label: "Toolkit Menu" + (opened ? "  ▾" : ""),
+      icon: iconEl(),
+      onPress: () => setView(opened ? "closed" : "menu"),
+    });
+    const rows = opened ? renderView(view, ctx, api, mk) : [];
+    return React.createElement(Row.Group, null, head, ...rows);
   }
 
-  function ManagerPage() {
-    const [, refresh] = React.useReducer((x) => x + 1, 0);
-    const api = { refresh };
+  function Panel() {
+    const [, tick] = React.useReducer((x) => x + 1, 0);
+    const [view, setView] = React.useState("home");
+    const api = { refresh: tick, go: setView, close() {} };
+    const item = (key, label, onPress, extra) =>
+      React.createElement(Item, { key, label, onPress, ...extra });
     return React.createElement(
       View, null,
-      ...IDS.filter((id) => id !== "manager").map((id) =>
-        React.createElement(Item, {
-          key: id,
-          label: (enabled(id) ? "✓  " : "✗  ") + TITLE[id] + (unavailable(id) ? "  (غير متاحة)" : ""),
-          dim: !enabled(id),
-          onPress: () => { setEnabled(id, !enabled(id)); refresh(); },
-          onLongPress: () => manage(id, api),
-        }))
+      ...renderView(view, { home: "home", channelId: null, message: null }, api, item)
     );
   }
 
@@ -1136,10 +1475,8 @@
 
     function addRow(message, ret) {
       const Row = rowComp();
-      if (!Row || !ret) return ret;
-      const group = Row.Group
-        ? React.createElement(Row.Group, { key: "toolkit-group" }, React.createElement(Toolkit, { key: "toolkit", message }))
-        : React.createElement(View, { key: "toolkit-group" }, React.createElement(Toolkit, { key: "toolkit", message }));
+      if (!Row?.Group || !ret) return ret;
+      const group = React.createElement(ToolkitGroup, { key: "toolkit-group", message });
       const list = findInReactTree(
         ret,
         (n) => Array.isArray(n) && n.some((c) => c?.type?.name === "ActionSheetRowGroup")
@@ -1186,7 +1523,8 @@
       [["silentTyping"], silentTypingFeature],
       [["anonFiles"], restFeature],
       [["relNotify"], relationshipFeature],
-      [["hideChat"], hideChatFeature],
+      [["hideChat", "folders"], dmFeature],
+      [["servers"], guildFeature],
       [[], keywordFeature],
     ];
     for (const [ids, start] of jobs) {
@@ -1210,7 +1548,10 @@
       let tries = 0;
       const run = () => {
         const r = scan(true);
-        if (r.patched) toast("Copy Bio: patched " + r.patched);
+        if (r.patched) {
+          toast("Toolkit: patched " + r.patched);
+          avail.attachButtons = true;
+        }
         if (++tries >= 40) { clearInterval(timer); timer = null; }
       };
       run();
@@ -1227,12 +1568,13 @@
     },
     settings: () =>
       React.createElement(
-        View, { style: { padding: 16 } },
-        React.createElement(ManagerPage),
+        ReactNative.ScrollView,
+        { style: { flex: 1 }, contentContainerStyle: { padding: 16, paddingBottom: 90 } },
+        React.createElement(Panel),
         React.createElement(
           Pressable,
           {
-            style: { backgroundColor: "#5865F2", padding: 14, borderRadius: 8, marginTop: 12 },
+            style: { backgroundColor: "#5865F2", padding: 14, borderRadius: 8, marginTop: 16 },
             onPress: () => {
               const r = scan(true);
               try {
