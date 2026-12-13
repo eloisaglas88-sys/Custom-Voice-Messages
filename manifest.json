@@ -1,8 +1,8 @@
 {
-  "name": "Custom Voice Messages Plus",
-  "description": "Send any audio or video file as a native voice message from the chat bar",
-  "authors": [{ "name": "You" }],
+  "name": "Copy Bio",
+  "description": "Copy bio, download avatar and banner, and jump to the first message.",
+  "authors": [{ "name": "me" }],
   "main": "index.js",
-  "hash": "v2",
-  "vendetta": { "icon": "ic_audio" }
+  "hash": "v4",
+  "vendetta": { "icon": "ic_message_copy" }
 }
