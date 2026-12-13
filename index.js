@@ -425,30 +425,38 @@
     return minutes > 0 && minutes <= 20160 ? { minutes, note: m[2] ?? "" } : null;
   }
 
+  function saveReminder(message, minutes, note) {
+    const channelId = message.channel_id ?? message.channelId;
+    const r = {
+      key: message.id + ":" + Date.now(),
+      channelId,
+      messageId: message.id,
+      guildId: findByStoreName("ChannelStore")?.getChannel?.(channelId)?.guild_id ?? "@me",
+      name: message.author?.globalName ?? message.author?.username ?? "هذا الشخص",
+      note,
+      at: Date.now() + minutes * 60000,
+    };
+    storage.reminders = [...(storage.reminders ?? []), r];
+    schedule(r);
+    toast("سأذكّرك بعد " + duration(minutes * 60000));
+  }
+
+  // الملاحظة تُقرأ من مربع الكتابة (دون إرسال) بدل نافذة إدخال
   function addReminder(message) {
     const channelId = message.channel_id ?? message.channelId;
-    ui.alerts.showInputAlert({
-      title: "ذكّرني أرد",
-      placeholder: "الدقائق ثم الملاحظة، مثال: 30 رد على سؤاله",
-      confirmText: "حفظ",
-      cancelText: "إلغاء",
-      onConfirm: (input) => {
-        const parsed = parseReminder(input);
-        if (!parsed) return toast("اكتب عدد الدقائق أولاً (حتى 20160)");
-        const r = {
-          key: message.id + ":" + Date.now(),
-          channelId,
-          messageId: message.id,
-          guildId: findByStoreName("ChannelStore")?.getChannel?.(channelId)?.guild_id ?? "@me",
-          name: message.author?.globalName ?? message.author?.username ?? "هذا الشخص",
-          note: parsed.note,
-          at: Date.now() + parsed.minutes * 60000,
-        };
-        storage.reminders = [...(storage.reminders ?? []), r];
-        schedule(r);
-        toast("سأذكّرك بعد " + parsed.minutes + " دقيقة");
-      },
-    });
+    const draft = String(findByStoreName("DraftStore")?.getDraft?.(channelId, 0) ?? "").trim();
+    const parsed = parseReminder(draft);
+    if (parsed) return saveReminder(message, parsed.minutes, parsed.note);
+    ReactNative.Alert.alert(
+      "ذكّرني أرد بعد",
+      draft ? "الملاحظة: " + draft : "لإضافة ملاحظة اكتبها في مربع الكتابة دون إرسال",
+      [
+        { text: "10 دقائق", onPress: () => saveReminder(message, 10, draft) },
+        { text: "ساعة", onPress: () => saveReminder(message, 60, draft) },
+        { text: "3 ساعات", onPress: () => saveReminder(message, 180, draft) },
+      ],
+      { cancelable: true }
+    );
   }
 
   // ===== حساب الوقت بين رسالتين =====
@@ -512,56 +520,6 @@
     }));
   }
 
-  // ===== إخفاء الإزعاج =====
-  const ANNOYING = /^(shop|shop this look|nitro|get nitro|buy nitro|gift nitro|send a gift)$/i;
-  const isAnnoying = (p) =>
-    [p?.label, p?.title, p?.accessibilityLabel].some(
-      (t) => typeof t === "string" && ANNOYING.test(t)
-    );
-
-  function cleanItems(items) {
-    let changed = false;
-    const out = [];
-    for (const item of items) {
-      if (Array.isArray(item)) {
-        const inner = cleanItems(item);
-        if (inner !== item) changed = true;
-        out.push(inner);
-      } else if (isAnnoying(item)) {
-        changed = true;
-      } else {
-        out.push(item);
-      }
-    }
-    return changed ? out : items;
-  }
-
-  function cleanElement(args, orig) {
-    const [type, props] = args;
-    if (storage.hideAds !== false && props) {
-      if (isAnnoying(props)) return orig(React.Fragment, {});
-      if (Array.isArray(props.items)) {
-        const items = cleanItems(props.items);
-        if (items !== props.items) {
-          return orig(type, { ...props, items }, ...args.slice(2));
-        }
-      }
-    }
-    return orig(...args);
-  }
-
-  function hideAdsFeature() {
-    const jsx = findByProps("jsx", "jsxs");
-    for (const [obj, name] of [[jsx, "jsx"], [jsx, "jsxs"], [React, "createElement"]]) {
-      if (obj?.[name]) extraStops.push(patcher.instead(name, obj, cleanElement));
-    }
-  }
-
-  function toggleAds() {
-    storage.hideAds = storage.hideAds === false;
-    toast("إخفاء الإزعاج " + (storage.hideAds ? "مفعّل" : "متوقف"));
-  }
-
   // ===== خيارات قائمة الرسالة =====
   function messageRows(message) {
     const channelId = message.channel_id ?? message.channelId;
@@ -574,12 +532,11 @@
       ["ذكّرني أرد", () => addReminder(message)],
       [firstPick === null ? "حساب الوقت: الأولى" : "حساب الوقت: الثانية", () => pickTime(message)],
       [storage.privacy ? "إيقاف الخصوصية" : "وضع الخصوصية", togglePrivacy],
-      [storage.hideAds !== false ? "إظهار الإزعاج" : "إخفاء الإزعاج", toggleAds],
     ];
   }
 
   function startExtras() {
-    for (const start of [privacyFeature, hideAdsFeature]) {
+    for (const start of [privacyFeature]) {
       try { start(); } catch (e) { console.log(e); }
     }
     for (const r of storage.reminders ?? []) schedule(r);
@@ -612,8 +569,7 @@
       );
     return React.createElement(
       View, null,
-      toggle("وضع الخصوصية", !!storage.privacy, togglePrivacy),
-      toggle("إخفاء الإزعاج", storage.hideAds !== false, toggleAds)
+      toggle("وضع الخصوصية", !!storage.privacy, togglePrivacy)
     );
   }
 
