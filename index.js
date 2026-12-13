@@ -208,12 +208,12 @@
           onPress,
         });
       const rows = [make("firstmessage", "Firstmessage", () => jump(message))];
-      for (const [label, action] of messageRows(message)) {
+      messageRows(message).forEach(([label, action]) => {
         rows.push(make(label, label, () => {
           try { sheets.hideActionSheet(); } catch (e) {}
           try { action(); } catch (e) { console.log(e); toast("تعذر تنفيذ: " + label); }
         }));
-      }
+      });
       const group = Row.Group
         ? React.createElement(Row.Group, { key: "firstmessage-group" }, ...rows)
         : React.createElement(View, { key: "firstmessage-group" }, ...rows);
@@ -471,10 +471,31 @@
     toast("الخصوصية " + (storage.privacy ? "مفعّلة" : "متوقفة") + "، أعد فتح المحادثة");
   }
 
-  function mask(m) {
-    if (!m) return;
-    if (m.username) m.username = "••••••";
-    if (m.avatarURL) m.avatarURL = "https://cdn.discordapp.com/embed/avatars/0.png";
+  const aliases = new Map();
+  const nameAlias = new Map();
+  let aliasCount = 0;
+
+  function aliasFor(key, isMe) {
+    if (!aliases.has(key)) {
+      const n = isMe ? 0 : ++aliasCount;
+      aliases.set(key, {
+        name: isMe ? "أنا" : "شخص " + n,
+        avatar: "https://cdn.discordapp.com/embed/avatars/" + (n % 6) + ".png",
+      });
+    }
+    return aliases.get(key);
+  }
+
+  function mask(m, authorId) {
+    if (!m?.username) return;
+    const me = findByStoreName("UserStore")?.getCurrentUser?.()?.id;
+    const id = authorId ?? m.authorId;
+    const alias = id
+      ? aliasFor(id, id === me)
+      : nameAlias.get(m.username) ?? aliasFor(m.username, false);
+    nameAlias.set(m.username, alias);
+    m.username = alias.name;
+    if (m.avatarURL) m.avatarURL = alias.avatar;
     if (m.roleIcon) m.roleIcon = undefined;
   }
 
@@ -486,7 +507,7 @@
     }
     extraStops.push(patcher.after("generate", RowManager.prototype, (args, row) => {
       if (!storage.privacy) return;
-      mask(row?.message);
+      mask(row?.message, args[0]?.message?.author?.id);
       mask(row?.message?.referencedMessage?.message);
     }));
   }
@@ -536,6 +557,11 @@
     }
   }
 
+  function toggleAds() {
+    storage.hideAds = storage.hideAds === false;
+    toast("إخفاء الإزعاج " + (storage.hideAds ? "مفعّل" : "متوقف"));
+  }
+
   // ===== خيارات قائمة الرسالة =====
   function messageRows(message) {
     const channelId = message.channel_id ?? message.channelId;
@@ -543,12 +569,13 @@
     const equations = findEquations(message.content);
     return [
       ["إحصائيات المحادثة", () => chatStats(channelId)],
-      files.length && ["معلومات الملف", () => fileInfo(files)],
-      equations.length && ["احسب", () => show("الحاسبة", equations.join("\n"))],
+      ["معلومات الملف", () => files.length ? fileInfo(files) : toast("لا يوجد ملف في هذه الرسالة")],
+      ["احسب", () => equations.length ? show("الحاسبة", equations.join("\n")) : toast("لا توجد معادلة في هذه الرسالة")],
       ["ذكّرني أرد", () => addReminder(message)],
       [firstPick === null ? "حساب الوقت: الأولى" : "حساب الوقت: الثانية", () => pickTime(message)],
       [storage.privacy ? "إيقاف الخصوصية" : "وضع الخصوصية", togglePrivacy],
-    ].filter(Boolean);
+      [storage.hideAds !== false ? "إظهار الإزعاج" : "إخفاء الإزعاج", toggleAds],
+    ];
   }
 
   function startExtras() {
@@ -586,9 +613,7 @@
     return React.createElement(
       View, null,
       toggle("وضع الخصوصية", !!storage.privacy, togglePrivacy),
-      toggle("إخفاء الإزعاج", storage.hideAds !== false, () => {
-        storage.hideAds = storage.hideAds === false;
-      })
+      toggle("إخفاء الإزعاج", storage.hideAds !== false, toggleAds)
     );
   }
 
