@@ -1,8 +1,8 @@
 {
-  "name": "Copy Bio",
-  "description": "Copy bio, download avatar and banner, and jump to the first message, chat tools and privacy.",
+  "name": "Toolkit",
+  "description": "Profile, message and chat tools.",
   "authors": [{ "name": "me" }],
   "main": "index.js",
-  "hash": "v8",
+  "hash": "v9",
   "vendetta": { "icon": "ic_message_copy" }
 }
