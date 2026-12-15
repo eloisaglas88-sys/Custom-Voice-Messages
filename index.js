@@ -308,7 +308,7 @@
 
       return React.createElement(
         View, null, ret,
-        once("bio:" + (id ?? bio.slice(0, 40)), React.createElement(
+        once("bio:" + bio.slice(0, 60), React.createElement(
           View,
           { style: { flexDirection: "row", flexWrap: "wrap", alignItems: "center" } },
           ...row
@@ -375,7 +375,7 @@
       const a = findActivity(props);
       if (!a) return ret;
       // منع تكرار الأزرار عندما يطابق أكثر من مكوّن نفس النشاط
-      const key = "act:" + (findUserId(props) ?? "") + ":" + (a.application_id ?? "") + ":" + a.name;
+      const key = "act:" + a.name + ":" + (a.application_id ?? "") + ":" + (a.details ?? "") + ":" + (a.state ?? "");
       const row = [
         btn("Copy Status", () => {
           try { copy(a.name); toast("Status copied: " + a.name); } catch (e) { toast("Copy failed"); }
@@ -485,17 +485,18 @@
     let diagInfo = null;
 
     // يبحث (بعمق محدود) عن عنصر يحتوي النص المطلوب
-    const hasText = (n, d) => {
+    const hasText = (n, d, want) => {
+      const w = want ?? TXT;
       if (n == null || d > 4) return false;
-      if (typeof n === "string") return n === TXT;
-      if (Array.isArray(n)) return n.some((x) => hasText(x, d + 1));
+      if (typeof n === "string") return n === w;
+      if (Array.isArray(n)) return n.some((x) => hasText(x, d + 1, w));
       if (typeof n !== "object") return false;
       if (isEl(n)) {
         const p = n.props;
-        return hasText(p.label, d + 1) || hasText(p.title, d + 1) ||
-          hasText(p.text, d + 1) || hasText(p.children, d + 1);
+        return hasText(p.label, d + 1, w) || hasText(p.title, d + 1, w) ||
+          hasText(p.text, d + 1, w) || hasText(p.children, d + 1, w);
       }
-      return n.label === TXT || n.title === TXT || n.name === TXT || n.text === TXT;
+      return n.label === w || n.title === w || n.name === w || n.text === w;
     };
 
     const swapText = (n, d) => {
@@ -550,7 +551,7 @@
       (isEl(c) ? true : (c.label === TXT || c.title === TXT || c.name === TXT || c.text === TXT));
 
     const inject = (arr) => {
-      if (!Array.isArray(arr) || arr.some((c) => c?.key === "copy-note" || c?.id === "copy-note")) return false;
+      if (!Array.isArray(arr) || arr.some((c) => c?.key === "copy-note" || c?.id === "copy-note" || (c && typeof c === "object" && hasText(c, 0, "Copy Note")))) return false;
       const i = arr.findIndex(isRow);
       if (i < 0) return false;
       arr.splice(i + 1, 0, noteRow(arr[i]));
@@ -609,7 +610,7 @@
         }
         const rest = args.slice(2);
         const i = rest.findIndex(isRow);
-        if (i >= 0 && !rest.some((c) => c?.key === "copy-note")) {
+        if (i >= 0 && !rest.some((c) => c?.key === "copy-note" || (c && typeof c === "object" && hasText(c, 0, "Copy Note")))) {
           args.splice(2 + i + 1, 0, noteRow(rest[i]));
         }
       } catch (e) {}
