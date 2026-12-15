@@ -8,6 +8,8 @@
   const LOOSE = /profile.*(bio|about|banner|avatar|header)|(banner|avatar|header).*profile/i;
   const BLUE = "#00A8FC";
   const ATT = /voice.*message|audio.*(player|attach|message)|(player|attach).*audio|file.*(attach|embed|preview)|attach.*(file|audio|voice)/i;
+  // مكوّنات بطاقة النشاط (Listening / Playing ...)
+  const ACT = /^(User)?(Profile)?(Rich)?(Presence|Activity)(Card)?$|(activity|presence|spotify|listening).*(card|section)|(card|section).*(activity|presence)/i;
   const claimed = new Map();
   const unpatches = [];
   const extraStops = [];
@@ -114,7 +116,7 @@
     "factCheck", "linkCheck", "setMarker", "goMarker", "timeBetween", "keywordAlerts",
     "userNote", "voiceDl", "copyFile", "readAll", "folders", "hideChat", "servers",
     "privacy", "silentTyping", "anonFiles", "hideAttach", "noBlocked", "platform",
-    "highlightOwn", "relNotify", "attachButtons", "manager",
+    "highlightOwn", "relNotify", "attachButtons", "statusButtons", "manager",
   ];
   const TITLE = {
     firstMessage: "First Message", chatStats: "Chat Stats", chatBalance: "Chat Balance",
@@ -127,13 +129,14 @@
     anonFiles: "Anonymise File Names", hideAttach: "Hide Attachments",
     noBlocked: "No Blocked Messages", platform: "Platform Indicators",
     highlightOwn: "HighlightOwnMessages", relNotify: "Relationship Notifier",
-    attachButtons: "Attachment Buttons", manager: "Feature Manager",
+    attachButtons: "Attachment Buttons", statusButtons: "Status Buttons",
+    manager: "Feature Manager",
   };
   const TOGGLES = new Set([
     "privacy", "silentTyping", "anonFiles", "hideAttach", "noBlocked",
     "platform", "highlightOwn", "relNotify",
   ]);
-  const BACKGROUND = new Set(["attachButtons"]);
+  const BACKGROUND = new Set(["attachButtons", "statusButtons"]);
 
   const enabled = (id) => !storage.disabled?.[id];
   const setEnabled = (id, v) => { storage.disabled = { ...storage.disabled, [id]: !v }; };
@@ -228,6 +231,15 @@
     );
   }
 
+  function getDisplayName(id, props) {
+    try {
+      const u = (id && findByStoreName("UserStore")?.getUser?.(id)) || props?.user || props?.profile?.user;
+      return u?.globalName || u?.global_name || u?.username || null;
+    } catch (e) {
+      return null;
+    }
+  }
+
   function addButton(props, ret) {
     try {
       if (!ret || !props) return ret;
@@ -240,6 +252,11 @@
         btn("Copy", () => {
           try { copy(bio); toast("Bio copied"); } catch (e) { toast("Copy failed"); }
         }),
+        btn("Copy Name", () => {
+          const name = getDisplayName(id, props);
+          if (!name) return toast("Name not found");
+          try { copy(name); toast("Name copied: " + name); } catch (e) { toast("Copy failed"); }
+        }),
         btn("Download Avatar", () =>
           id ? download(getAvatarUrl(id), "avatar") : toast("User ID not found")
         ),
@@ -248,6 +265,85 @@
         ),
       ];
 
+      return React.createElement(
+        View, null, ret,
+        React.createElement(
+          View,
+          { style: { flexDirection: "row", flexWrap: "wrap", alignItems: "center" } },
+          ...row
+        )
+      );
+    } catch (e) {
+      return ret;
+    }
+  }
+
+  // ===== أزرار الحالة (Status): نسخ الاسم / الوصف / تحميل الصورة =====
+  const validActivity = (a) =>
+    !!a && typeof a === "object" && typeof a.name === "string" && typeof a.type === "number";
+
+  function findActivity(props) {
+    const direct = props.activity ?? props.richPresence ?? props.presence?.activity;
+    if (validActivity(direct)) return direct;
+    const list = props.activities ?? props.presence?.activities;
+    if (Array.isArray(list)) {
+      const a = list.find((x) => validActivity(x) && x.type !== 4);
+      if (a) return a;
+    }
+    const uid = findUserId(props);
+    if (uid) {
+      try {
+        const acts = findByStoreName("PresenceStore")?.getActivities?.(uid);
+        if (Array.isArray(acts)) {
+          const a = acts.find((x) => validActivity(x) && x.type !== 4);
+          if (a) return a;
+        }
+      } catch (e) {}
+    }
+    return null;
+  }
+
+  function activityText(a) {
+    const assets = a.assets ?? {};
+    return [a.details, a.state, assets.large_text ?? assets.largeText]
+      .filter((x) => typeof x === "string" && x.trim())
+      .join("\n");
+  }
+
+  function activityImage(a) {
+    const assets = a.assets ?? {};
+    const img =
+      assets.large_image ?? assets.largeImage ?? assets.small_image ?? assets.smallImage;
+    if (!img) return null;
+    const s = String(img);
+    if (s.startsWith("mp:external/")) return "https://media.discordapp.net/external/" + s.slice(12);
+    if (s.startsWith("mp:")) return "https://media.discordapp.net/" + s.slice(3);
+    if (s.startsWith("spotify:")) return "https://i.scdn.co/image/" + s.slice(8);
+    if (s.startsWith("youtube:")) return "https://i.ytimg.com/vi/" + s.slice(8) + "/hqdefault_live.jpg";
+    if (s.startsWith("twitch:")) {
+      return "https://static-cdn.jtvnw.net/previews-ttv/live_user_" + s.slice(7) + "-1280x720.jpg";
+    }
+    if (/^https?:\/\//i.test(s)) return s;
+    const app = a.application_id ?? a.applicationId;
+    return app ? "https://cdn.discordapp.com/app-assets/" + app + "/" + s + ".png?size=1024" : null;
+  }
+
+  function addActivityButtons(props, ret) {
+    try {
+      if (!ret || !props || !enabled("statusButtons")) return ret;
+      const a = findActivity(props);
+      if (!a) return ret;
+      const row = [
+        btn("Copy Status", () => {
+          try { copy(a.name); toast("Status copied: " + a.name); } catch (e) { toast("Copy failed"); }
+        }),
+        btn("Copy Description", () => {
+          const t = activityText(a);
+          if (!t) return toast("No description found");
+          try { copy(t); toast("Description copied"); } catch (e) { toast("Copy failed"); }
+        }),
+        btn("Download Status Image", () => download(activityImage(a), "status image")),
+      ];
       return React.createElement(
         View, null, ret,
         React.createElement(
@@ -281,13 +377,16 @@
         const name = t.fn.displayName || t.fn.name || "";
         const isBio = t.key === "default" && STRICT.test(name);
         const isAtt = !isBio && ATT.test(name);
-        if (!isBio && !isAtt && !LOOSE.test(name)) continue;
+        const isAct = !isBio && !isAtt && ACT.test(name);
+        if (!isBio && !isAtt && !isAct && !LOOSE.test(name)) continue;
         found.push(id + ":" + name);
-        if (patch && (isBio || isAtt) && !done.has(exp)) {
+        if (patch && (isBio || isAtt || isAct) && !done.has(exp)) {
           done.add(exp);
           unpatches.push(
             isBio
               ? patcher.after(t.key, t.holder, (args, ret) => addButton(args[0], ret))
+              : isAct
+              ? patcher.after(t.key, t.holder, (args, ret) => addActivityButtons(args[0], ret))
               : patcher.after(t.key, t.holder, (args, ret) => addAttachmentButtons(args[0], ret, name))
           );
           patched++;
@@ -1551,6 +1650,7 @@
         if (r.patched) {
           toast("Toolkit: patched " + r.patched);
           avail.attachButtons = true;
+          avail.statusButtons = true;
         }
         if (++tries >= 40) { clearInterval(timer); timer = null; }
       };
