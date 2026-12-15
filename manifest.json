@@ -3,6 +3,6 @@
   "description": "Profile, message and chat tools.",
   "authors": [{ "name": "me" }],
   "main": "index.js",
-  "hash": "v15",
+  "hash": "v16",
   "vendetta": { "icon": "ic_message_copy" }
 }
