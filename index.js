@@ -151,11 +151,14 @@
 
   // ===== Copy Bio / تنزيل الصور =====
   let lastUser = null;
+  let lastUserAt = 0;
+  let menuDiag = null;
+  let menuDiagResult = null;
   const actClaim = new Map();
 
   function findUserId(props) {
     const r = findUserId0(props);
-    if (r) lastUser = r;
+    if (r) { lastUser = r; lastUserAt = Date.now(); }
     return r;
   }
 
@@ -476,34 +479,76 @@
 
   // يضيف Copy Note بعد أي صف "Copy Username" أياً كان نوع القائمة
   function menuFeature() {
-    if (typeof React.createElement !== "function") return false;
     const TXT = "Copy Username";
-    const isEl = (c) => !!c && typeof c === "object" && !!c.props && c.$$typeof;
-    const isRow = (c) => {
-      if (!c || typeof c !== "object") return false;
-      if (isEl(c)) {
-        const p = c.props;
-        return p.label === TXT || p.title === TXT || p.children === TXT || p.text === TXT;
+    const isEl = (c) => !!c && typeof c === "object" && !!c.props && !!c.$$typeof;
+    let diag = false;
+    let diagInfo = null;
+
+    // يبحث (بعمق محدود) عن عنصر يحتوي النص المطلوب
+    const hasText = (n, d) => {
+      if (n == null || d > 4) return false;
+      if (typeof n === "string") return n === TXT;
+      if (Array.isArray(n)) return n.some((x) => hasText(x, d + 1));
+      if (typeof n !== "object") return false;
+      if (isEl(n)) {
+        const p = n.props;
+        return hasText(p.label, d + 1) || hasText(p.title, d + 1) ||
+          hasText(p.text, d + 1) || hasText(p.children, d + 1);
       }
-      return c.label === TXT || c.title === TXT || c.name === TXT;
+      return n.label === TXT || n.title === TXT || n.name === TXT || n.text === TXT;
     };
+
+    const swapText = (n, d) => {
+      if (n == null || d > 5) return n;
+      if (typeof n === "string") return n === TXT ? "Copy Note" : n;
+      if (Array.isArray(n)) return n.map((x) => swapText(x, d + 1));
+      if (isEl(n)) {
+        const p = {};
+        for (const k of ["label", "title", "text", "children"]) {
+          if (k in n.props) p[k] = swapText(n.props[k], d + 1);
+        }
+        return React.cloneElement(n, p);
+      }
+      return n;
+    };
+
     const onPress = () => {
-      try { getSheets()?.hideActionSheet(); } catch (e) {}
+      for (const f of [
+        () => getSheets()?.hideActionSheet(),
+        () => findByProps("closeContextMenu")?.closeContextMenu(),
+        () => findByProps("hideContextMenu")?.hideContextMenu(),
+        () => findByProps("closePopout")?.closePopout?.(),
+      ]) { try { f(); } catch (e) {} }
       copyNote(lastUser);
     };
+
     const noteRow = (row) => {
       if (isEl(row)) {
+        const extra = { key: "copy-note", onPress };
         const p = row.props;
-        const next = { ...p, key: "copy-note", onPress };
-        if (p.onSelect) next.onSelect = onPress;
-        if (p.onClick) next.onClick = onPress;
-        for (const f of ["label", "title", "children", "text"]) if (p[f] === TXT) next[f] = "Copy Note";
-        return React.createElement(row.type, next);
+        if ("onSelect" in p) extra.onSelect = onPress;
+        if ("onClick" in p) extra.onClick = onPress;
+        if ("action" in p) extra.action = onPress;
+        const c = React.cloneElement(row, { ...extra, ...swapProps(p) });
+        return c;
       }
-      const o = { ...row, key: "copy-note", id: "copy-note", onPress, action: onPress, onSelect: onPress };
-      for (const f of ["label", "title", "name"]) if (row[f] === TXT) o[f] = "Copy Note";
+      const o = { ...row, key: "copy-note", id: "copy-note" };
+      for (const k of ["onPress", "onSelect", "action", "onClick"]) if (k in row) o[k] = onPress;
+      if (!("onPress" in o)) o.onPress = onPress;
+      for (const k of ["label", "title", "name", "text"]) if (row[k] === TXT) o[k] = "Copy Note";
       return o;
     };
+    const swapProps = (p) => {
+      const out = {};
+      for (const k of ["label", "title", "text", "children"]) {
+        if (k in p) out[k] = swapText(p[k], 0);
+      }
+      return out;
+    };
+
+    const isRow = (c) => !!c && typeof c === "object" && hasText(c, 0) &&
+      (isEl(c) ? true : (c.label === TXT || c.title === TXT || c.name === TXT || c.text === TXT));
+
     const inject = (arr) => {
       if (!Array.isArray(arr) || arr.some((c) => c?.key === "copy-note" || c?.id === "copy-note")) return false;
       const i = arr.findIndex(isRow);
@@ -511,15 +556,54 @@
       arr.splice(i + 1, 0, noteRow(arr[i]));
       return true;
     };
+
+    // يمشي داخل props (حتى عمق 4) باحثاً عن مصفوفة تحوي صف Copy Username
+    const seen = new Set();
+    const walk = (v, d, path, budget) => {
+      if (!v || typeof v !== "object" || d > 4 || budget.n-- <= 0 || seen.has(v)) return false;
+      seen.add(v);
+      if (Array.isArray(v)) {
+        if (inject(v)) { if (diag) diagInfo.path = path; return true; }
+        for (let i = 0; i < v.length; i++) if (walk(v[i], d + 1, path + "[" + i + "]", budget)) return true;
+        return false;
+      }
+      const target = isEl(v) ? v.props : v;
+      if (!target || typeof target !== "object") return false;
+      for (const k of Object.keys(target)) {
+        if (k === "children" && isEl(v) && !Array.isArray(target[k])) {
+          // عنصر واحد: ادخل داخله
+        }
+        let c;
+        try { c = target[k]; } catch (e) { continue; }
+        if (c && typeof c === "object" && !c.$$typeof_skip && walk(c, d + 1, path + "." + k, budget)) return true;
+      }
+      return false;
+    };
+
+    const quick = (props) => {
+      // فحص رخيص قبل المشي العميق
+      if (!props || typeof props !== "object") return false;
+      for (const k in props) {
+        const v = props[k];
+        if (v && typeof v === "object") return true;
+      }
+      return false;
+    };
+
     const handler = (args) => {
       try {
-        if (!enabled("copyNote") || args.length < 2) return;
+        if (args.length < 2 || !(enabled("copyNote") || diag)) return;
         const props = args[1];
-        if (props && typeof props === "object") {
-          for (const k of ["children", "items", "options", "data", "actions", "rows"]) {
-            if (inject(props[k])) return;
-          }
+        if (!quick(props)) return;
+        seen.clear();
+        if (diag && !diagInfo.type && hasPropsText(props)) {
+          const t = args[0];
+          diagInfo.type = typeof t === "function" ? (t.displayName || t.name || "anon-fn") : String(t?.displayName ?? t?.name ?? t);
+          diagInfo.keys = Object.keys(props).join(",");
         }
+        if (!enabled("copyNote")) return;
+        if (Date.now() - lastUserAt > 3600000) return;
+        if (walk(props, 0, "props", { n: 80 })) return;
         for (let i = 2; i < args.length; i++) {
           if (Array.isArray(args[i]) && inject(args[i])) return;
         }
@@ -530,6 +614,24 @@
         }
       } catch (e) {}
     };
+
+    const hasPropsText = (props) => {
+      const b = { n: 80 };
+      const go = (v, d) => {
+        if (!v || d > 4 || b.n-- <= 0) return false;
+        if (typeof v === "string") return v === TXT;
+        if (typeof v !== "object") return false;
+        const t = isEl(v) ? v.props : v;
+        for (const k of Object.keys(t)) {
+          let c;
+          try { c = t[k]; } catch (e) { continue; }
+          if (go(c, d + 1)) return true;
+        }
+        return false;
+      };
+      return go(props, 0);
+    };
+
     let hooked = false;
     if (typeof React.createElement === "function") {
       extraStops.push(patcher.before("createElement", React, handler));
@@ -544,6 +646,19 @@
         }
       }
     }
+
+    // تشخيص: يلتقط أول عنصر يحتوي Copy Username وينسخ بنيته
+    menuDiag = () => {
+      diag = true;
+      diagInfo = { type: null, keys: null, path: null };
+      toast("افتح قائمة ⋯ الآن ثم عد وانسخ التشخيص");
+    };
+    menuDiagResult = () => {
+      diag = false;
+      const r = diagInfo ? JSON.stringify(diagInfo) : "no data";
+      try { copy(r); } catch (e) {}
+      toast("نُسخ التشخيص: " + r.slice(0, 80));
+    };
     return hooked;
   }
 
@@ -1863,6 +1978,24 @@
         ReactNative.ScrollView,
         { style: { flex: 1 }, contentContainerStyle: { padding: 16, paddingBottom: 90 } },
         React.createElement(Panel),
+        React.createElement(
+          Pressable,
+          {
+            style: { backgroundColor: "#3BA55C", padding: 14, borderRadius: 8, marginTop: 16 },
+            onPress: () => (menuDiag ? menuDiag() : toast("غير متاح")),
+          },
+          React.createElement(Text, { style: { color: "#fff", fontWeight: "600", textAlign: "center" } },
+            "1) Menu diagnostics: ابدأ")
+        ),
+        React.createElement(
+          Pressable,
+          {
+            style: { backgroundColor: "#3BA55C", padding: 14, borderRadius: 8, marginTop: 8 },
+            onPress: () => (menuDiagResult ? menuDiagResult() : toast("غير متاح")),
+          },
+          React.createElement(Text, { style: { color: "#fff", fontWeight: "600", textAlign: "center" } },
+            "2) Menu diagnostics: انسخ النتيجة")
+        ),
         React.createElement(
           Pressable,
           {
