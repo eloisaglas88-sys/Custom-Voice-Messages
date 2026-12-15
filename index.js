@@ -233,6 +233,34 @@
     }
   }
 
+  // يضمن ظهور مجموعة أزرار واحدة فقط لكل مفتاح، حتى لو رُسم أكثر من مكوّن
+  const owners = new Map();
+  const waiters = new Map();
+
+  function Once({ k, children }) {
+    const id = React.useRef({}).current;
+    const [, tick] = React.useReducer((x) => x + 1, 0);
+    if (!owners.has(k)) owners.set(k, id);
+    const mine = owners.get(k) === id;
+    React.useEffect(() => {
+      if (!mine) {
+        const set = waiters.get(k) ?? new Set();
+        set.add(tick);
+        waiters.set(k, set);
+      }
+      return () => {
+        waiters.get(k)?.delete(tick);
+        if (owners.get(k) === id) {
+          owners.delete(k);
+          waiters.get(k)?.forEach((t) => t());
+        }
+      };
+    }, [k, mine]);
+    return mine ? children : null;
+  }
+
+  const once = (k, el) => React.createElement(Once, { k }, el);
+
   function btn(label, onPress) {
     return React.createElement(
       Pressable,
@@ -277,11 +305,11 @@
 
       return React.createElement(
         View, null, ret,
-        React.createElement(
+        once("bio:" + (id ?? bio.slice(0, 40)), React.createElement(
           View,
           { style: { flexDirection: "row", flexWrap: "wrap", alignItems: "center" } },
           ...row
-        )
+        ))
       );
     } catch (e) {
       return ret;
@@ -344,11 +372,7 @@
       const a = findActivity(props);
       if (!a) return ret;
       // منع تكرار الأزرار عندما يطابق أكثر من مكوّن نفس النشاط
-      const key = (a.application_id ?? "") + ":" + a.name + ":" + (a.created_at ?? a.timestamps?.start ?? "");
-      const direct = props.activity === a || props.richPresence === a;
-      const cur = actClaim.get(key);
-      if (cur && cur.name !== name && !(direct && !cur.direct)) return ret;
-      actClaim.set(key, { name, direct });
+      const key = "act:" + (findUserId(props) ?? "") + ":" + (a.application_id ?? "") + ":" + a.name;
       const row = [
         btn("Copy Status", () => {
           try { copy(a.name); toast("Status copied: " + a.name); } catch (e) { toast("Copy failed"); }
@@ -362,11 +386,11 @@
       ];
       return React.createElement(
         View, null, ret,
-        React.createElement(
+        once(key, React.createElement(
           View,
           { style: { flexDirection: "row", flexWrap: "wrap", alignItems: "center" } },
           ...row
-        )
+        ))
       );
     } catch (e) {
       return ret;
@@ -453,45 +477,74 @@
   // يضيف Copy Note بعد أي صف "Copy Username" أياً كان نوع القائمة
   function menuFeature() {
     if (typeof React.createElement !== "function") return false;
-    const isRow = (c) =>
-      !!c && typeof c === "object" && !!c.props &&
-      (c.props.label === "Copy Username" || c.props.children === "Copy Username");
+    const TXT = "Copy Username";
+    const isEl = (c) => !!c && typeof c === "object" && !!c.props && c.$$typeof;
+    const isRow = (c) => {
+      if (!c || typeof c !== "object") return false;
+      if (isEl(c)) {
+        const p = c.props;
+        return p.label === TXT || p.title === TXT || p.children === TXT || p.text === TXT;
+      }
+      return c.label === TXT || c.title === TXT || c.name === TXT;
+    };
+    const onPress = () => {
+      try { getSheets()?.hideActionSheet(); } catch (e) {}
+      copyNote(lastUser);
+    };
     const noteRow = (row) => {
-      const p = row.props;
-      const onPress = () => {
-        try { getSheets()?.hideActionSheet(); } catch (e) {}
-        copyNote(lastUser);
-      };
-      const next = { ...p, key: "copy-note", onPress, onSelect: p.onSelect ? onPress : undefined };
-      if (p.label === "Copy Username") next.label = "Copy Note";
-      else next.children = "Copy Note";
-      return React.createElement(row.type, next);
+      if (isEl(row)) {
+        const p = row.props;
+        const next = { ...p, key: "copy-note", onPress };
+        if (p.onSelect) next.onSelect = onPress;
+        if (p.onClick) next.onClick = onPress;
+        for (const f of ["label", "title", "children", "text"]) if (p[f] === TXT) next[f] = "Copy Note";
+        return React.createElement(row.type, next);
+      }
+      const o = { ...row, key: "copy-note", id: "copy-note", onPress, action: onPress, onSelect: onPress };
+      for (const f of ["label", "title", "name"]) if (row[f] === TXT) o[f] = "Copy Note";
+      return o;
     };
     const inject = (arr) => {
-      if (!Array.isArray(arr) || arr.some((c) => c?.key === "copy-note")) return false;
+      if (!Array.isArray(arr) || arr.some((c) => c?.key === "copy-note" || c?.id === "copy-note")) return false;
       const i = arr.findIndex(isRow);
       if (i < 0) return false;
       arr.splice(i + 1, 0, noteRow(arr[i]));
       return true;
     };
-    extraStops.push(
-      patcher.before("createElement", React, (args) => {
-        try {
-          if (!enabled("copyNote") || args.length < 2) return;
-          const props = args[1];
-          if (props && Array.isArray(props.children) && inject(props.children)) return;
-          for (let i = 2; i < args.length; i++) {
-            if (Array.isArray(args[i]) && inject(args[i])) return;
+    const handler = (args) => {
+      try {
+        if (!enabled("copyNote") || args.length < 2) return;
+        const props = args[1];
+        if (props && typeof props === "object") {
+          for (const k of ["children", "items", "options", "data", "actions", "rows"]) {
+            if (inject(props[k])) return;
           }
-          const rest = args.slice(2);
-          const i = rest.findIndex(isRow);
-          if (i >= 0 && !rest.some((c) => c?.key === "copy-note")) {
-            args.splice(2 + i + 1, 0, noteRow(rest[i]));
-          }
-        } catch (e) {}
-      })
-    );
-    return true;
+        }
+        for (let i = 2; i < args.length; i++) {
+          if (Array.isArray(args[i]) && inject(args[i])) return;
+        }
+        const rest = args.slice(2);
+        const i = rest.findIndex(isRow);
+        if (i >= 0 && !rest.some((c) => c?.key === "copy-note")) {
+          args.splice(2 + i + 1, 0, noteRow(rest[i]));
+        }
+      } catch (e) {}
+    };
+    let hooked = false;
+    if (typeof React.createElement === "function") {
+      extraStops.push(patcher.before("createElement", React, handler));
+      hooked = true;
+    }
+    const runtime = findByProps("jsx", "jsxs");
+    if (runtime) {
+      for (const fn of ["jsx", "jsxs", "jsxDEV"]) {
+        if (typeof runtime[fn] === "function") {
+          extraStops.push(patcher.before(fn, runtime, handler));
+          hooked = true;
+        }
+      }
+    }
+    return hooked;
   }
 
   function patchTarget(exp) {
