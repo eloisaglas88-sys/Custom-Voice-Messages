@@ -150,7 +150,16 @@
   const unavailable = (id) => avail[id] === false;
 
   // ===== Copy Bio / تنزيل الصور =====
+  let lastUser = null;
+  const actClaim = new Map();
+
   function findUserId(props) {
+    const r = findUserId0(props);
+    if (r) lastUser = r;
+    return r;
+  }
+
+  function findUserId0(props) {
     const direct =
       props.userId ?? props.user?.id ?? props.user?.userId ??
       props.profile?.userId ?? props.userProfile?.userId;
@@ -329,11 +338,17 @@
     return app ? "https://cdn.discordapp.com/app-assets/" + app + "/" + s + ".png?size=1024" : null;
   }
 
-  function addActivityButtons(props, ret) {
+  function addActivityButtons(props, ret, name) {
     try {
       if (!ret || !props || !enabled("statusButtons")) return ret;
       const a = findActivity(props);
       if (!a) return ret;
+      // منع تكرار الأزرار عندما يطابق أكثر من مكوّن نفس النشاط
+      const key = (a.application_id ?? "") + ":" + a.name + ":" + (a.created_at ?? a.timestamps?.start ?? "");
+      const direct = props.activity === a || props.richPresence === a;
+      const cur = actClaim.get(key);
+      if (cur && cur.name !== name && !(direct && !cur.direct)) return ret;
+      actClaim.set(key, { name, direct });
       const row = [
         btn("Copy Status", () => {
           try { copy(a.name); toast("Status copied: " + a.name); } catch (e) { toast("Copy failed"); }
@@ -435,6 +450,50 @@
     return true;
   }
 
+  // يضيف Copy Note بعد أي صف "Copy Username" أياً كان نوع القائمة
+  function menuFeature() {
+    if (typeof React.createElement !== "function") return false;
+    const isRow = (c) =>
+      !!c && typeof c === "object" && !!c.props &&
+      (c.props.label === "Copy Username" || c.props.children === "Copy Username");
+    const noteRow = (row) => {
+      const p = row.props;
+      const onPress = () => {
+        try { getSheets()?.hideActionSheet(); } catch (e) {}
+        copyNote(lastUser);
+      };
+      const next = { ...p, key: "copy-note", onPress, onSelect: p.onSelect ? onPress : undefined };
+      if (p.label === "Copy Username") next.label = "Copy Note";
+      else next.children = "Copy Note";
+      return React.createElement(row.type, next);
+    };
+    const inject = (arr) => {
+      if (!Array.isArray(arr) || arr.some((c) => c?.key === "copy-note")) return false;
+      const i = arr.findIndex(isRow);
+      if (i < 0) return false;
+      arr.splice(i + 1, 0, noteRow(arr[i]));
+      return true;
+    };
+    extraStops.push(
+      patcher.before("createElement", React, (args) => {
+        try {
+          if (!enabled("copyNote") || args.length < 2) return;
+          const props = args[1];
+          if (props && Array.isArray(props.children) && inject(props.children)) return;
+          for (let i = 2; i < args.length; i++) {
+            if (Array.isArray(args[i]) && inject(args[i])) return;
+          }
+          const rest = args.slice(2);
+          const i = rest.findIndex(isRow);
+          if (i >= 0 && !rest.some((c) => c?.key === "copy-note")) {
+            args.splice(2 + i + 1, 0, noteRow(rest[i]));
+          }
+        } catch (e) {}
+      })
+    );
+    return true;
+  }
+
   function patchTarget(exp) {
     const d = exp.default;
     if (typeof d === "function") return { holder: exp, key: "default", fn: d };
@@ -464,7 +523,7 @@
             isBio
               ? patcher.after(t.key, t.holder, (args, ret) => addButton(args[0], ret))
               : isAct
-              ? patcher.after(t.key, t.holder, (args, ret) => addActivityButtons(args[0], ret))
+              ? patcher.after(t.key, t.holder, (args, ret) => addActivityButtons(args[0], ret, name))
               : patcher.after(t.key, t.holder, (args, ret) => addAttachmentButtons(args[0], ret, name))
           );
           patched++;
@@ -1703,6 +1762,7 @@
       [["hideChat", "folders"], dmFeature],
       [["servers"], guildFeature],
       [["copyNote"], profileMenuFeature],
+      [[], menuFeature],
       [[], keywordFeature],
     ];
     for (const [ids, start] of jobs) {
