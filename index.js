@@ -116,7 +116,7 @@
     "factCheck", "linkCheck", "setMarker", "goMarker", "timeBetween", "keywordAlerts",
     "userNote", "voiceDl", "copyFile", "readAll", "folders", "hideChat", "servers",
     "privacy", "silentTyping", "anonFiles", "hideAttach", "noBlocked", "platform",
-    "highlightOwn", "relNotify", "attachButtons", "statusButtons", "manager",
+    "highlightOwn", "relNotify", "attachButtons", "statusButtons", "copyNote", "manager",
   ];
   const TITLE = {
     firstMessage: "First Message", chatStats: "Chat Stats", chatBalance: "Chat Balance",
@@ -130,13 +130,14 @@
     noBlocked: "No Blocked Messages", platform: "Platform Indicators",
     highlightOwn: "HighlightOwnMessages", relNotify: "Relationship Notifier",
     attachButtons: "Attachment Buttons", statusButtons: "Status Buttons",
+    copyNote: "Copy Note",
     manager: "Feature Manager",
   };
   const TOGGLES = new Set([
     "privacy", "silentTyping", "anonFiles", "hideAttach", "noBlocked",
     "platform", "highlightOwn", "relNotify",
   ]);
-  const BACKGROUND = new Set(["attachButtons", "statusButtons"]);
+  const BACKGROUND = new Set(["attachButtons", "statusButtons", "copyNote"]);
 
   const enabled = (id) => !storage.disabled?.[id];
   const setEnabled = (id, v) => { storage.disabled = { ...storage.disabled, [id]: !v }; };
@@ -355,6 +356,83 @@
     } catch (e) {
       return ret;
     }
+  }
+
+  // ===== Copy Note (في قائمة ⋯ الخاصة ببروفايل المستخدم) =====
+  function noteText(id) {
+    try {
+      const acts = findByStoreName("PresenceStore")?.getActivities?.(id);
+      const c = Array.isArray(acts) ? acts.find((a) => a?.type === 4) : null;
+      const t = [c?.emoji?.id ? "" : c?.emoji?.name, c?.state].filter(Boolean).join(" ").trim();
+      if (t) return t;
+    } catch (e) {}
+    try {
+      const n = findByStoreName("NoteStore")?.getNote?.(id);
+      const t = typeof n === "string" ? n : n?.note;
+      if (t && String(t).trim()) return String(t);
+    } catch (e) {}
+    return null;
+  }
+
+  function copyNote(id) {
+    if (!id) return toast("User ID not found");
+    const t = noteText(id);
+    if (!t) return toast("No note found");
+    try { copy(t); toast("Note copied"); } catch (e) { toast("Copy failed"); }
+  }
+
+  function profileMenuFeature() {
+    const { findInReactTree } = vendetta.utils;
+    const sheets = getSheets();
+    if (!sheets?.openLazy) return false;
+    const patchedMods = new WeakSet();
+    const stops = [];
+    let alive = true;
+    let current = null;
+
+    const addNoteRow = (ret, props) => {
+      const Row = rowComp();
+      if (!Row || !ret || !enabled("copyNote")) return ret;
+      const isUserRow = (c) => c?.props?.label === "Copy Username";
+      const list = findInReactTree(ret, (n) => Array.isArray(n) && n.some(isUserRow));
+      if (!list || list.some((c) => c?.key === "copy-note")) return ret;
+      const id = findUserId(props ?? {}) ?? current;
+      const at = list.findIndex(isUserRow);
+      list.splice(at + 1, 0, React.createElement(Row, {
+        key: "copy-note",
+        label: "Copy Note",
+        onPress: () => {
+          try { getSheets()?.hideActionSheet(); } catch (e) {}
+          copyNote(id);
+        },
+      }));
+      return ret;
+    };
+
+    stops.push(
+      patcher.before("openLazy", sheets, ([component, key, data]) => {
+        if (typeof key !== "string" || key === "MessageLongPressActionSheet" || !/user|profile/i.test(key)) return;
+        current = findUserId(data ?? {});
+        component.then((mod) => {
+          if (!alive || !mod || patchedMods.has(mod)) return;
+          patchedMods.add(mod);
+          const memo = typeof mod.default?.type === "function";
+          if (!memo && typeof mod.default !== "function") return;
+          stops.push(
+            patcher.after(memo ? "type" : "default", memo ? mod.default : mod, (args, ret) => {
+              try { return addNoteRow(ret, args[0]); } catch (e) { return ret; }
+            })
+          );
+        });
+      })
+    );
+
+    extraStops.push(() => {
+      alive = false;
+      for (const s of stops) s();
+      stops.length = 0;
+    });
+    return true;
   }
 
   function patchTarget(exp) {
@@ -1624,6 +1702,7 @@
       [["relNotify"], relationshipFeature],
       [["hideChat", "folders"], dmFeature],
       [["servers"], guildFeature],
+      [["copyNote"], profileMenuFeature],
       [[], keywordFeature],
     ];
     for (const [ids, start] of jobs) {
