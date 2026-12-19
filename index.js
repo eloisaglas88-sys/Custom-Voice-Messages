@@ -1927,31 +1927,52 @@
     }
   }
 
-  // يلفّ عنوان "Messages" الكبير في أعلى صفحة الرسائل فقط
+  let headerDiag = null;
+
   function headerFeature() {
     if (typeof React.createElement !== "function") return false;
     let busy = false;
-    extraStops.push(
-      patcher.before("createElement", React, (args) => {
-        if (busy || !enabled("messagesTab")) return;
+    const isMsgs = (c) => c === "Messages" || (Array.isArray(c) && c.length === 1 && c[0] === "Messages");
+
+    const make = (isJsx) => (args) => {
+      try {
+        if (busy) return;
         const type = args[0];
         const props = args[1];
-        if (!props || props.children !== "Messages" || props.__tab) return;
-        if (type === Pressable || type === View || typeof type === "string") return;
-        // العنوان الكبير فقط: حجم الخط كبير أو variant يبدأ بـ heading
+        if (!props || props.__tab || !isMsgs(props.children)) return;
+        if (typeof type === "string" || type === Pressable || type === View) return;
         const flat = ReactNative.StyleSheet.flatten(props.style) ?? {};
         const variant = String(props.variant ?? "");
+        if (headerDiag) {
+          headerDiag.push({
+            via: isJsx ? "jsx" : "createElement",
+            type: type.displayName || type.name || String(type),
+            keys: Object.keys(props).join(","),
+            fontSize: flat.fontSize, variant,
+          });
+        }
+        if (!enabled("messagesTab")) return;
         const big = (flat.fontSize ?? 0) >= 18 || /heading|display/i.test(variant);
         if (!big) return;
         busy = true;
         try {
           const inner = React.createElement(type, { ...props, __tab: true });
-          return [Pressable, { onPress: openMessagesTab, hitSlop: 10 }, inner];
+          args[0] = Pressable;
+          args[1] = { onPress: openMessagesTab, hitSlop: 10, children: inner };
+          if (!isJsx) args.length = 2;
         } finally {
           busy = false;
         }
-      })
-    );
+      } catch (e) {}
+    };
+
+    extraStops.push(patcher.before("createElement", React, make(false)));
+    const runtime = findByProps("jsx", "jsxs");
+    if (runtime) {
+      for (const fn of ["jsx", "jsxs", "jsxDEV"]) {
+        if (typeof runtime[fn] === "function") extraStops.push(patcher.before(fn, runtime, make(true)));
+      }
+    }
     return true;
   }
 
@@ -2067,6 +2088,28 @@
     },
     settings: () =>
       React.createElement(
+                React.createElement(
+          Pressable,
+          {
+            style: { backgroundColor: "#F0B232", padding: 14, borderRadius: 8, marginTop: 16 },
+            onPress: () => { headerDiag = []; toast("بدأ التشخيص، انتقل لتبويب آخر ثم ارجع لصفحة Messages"); },
+          },
+          React.createElement(Text, { style: { color: "#000", fontWeight: "600", textAlign: "center" } },
+            "Header diagnostics: ابدأ")
+        ),
+        React.createElement(
+          Pressable,
+          {
+            style: { backgroundColor: "#F0B232", padding: 14, borderRadius: 8, marginTop: 8 },
+            onPress: () => {
+              const r = JSON.stringify(headerDiag ?? "لم يبدأ");
+              try { copy(r); } catch (e) {}
+              toast("نُسخ: " + r.slice(0, 80));
+            },
+          },
+          React.createElement(Text, { style: { color: "#000", fontWeight: "600", textAlign: "center" } },
+            "Header diagnostics: انسخ النتيجة")
+        ),
         ReactNative.ScrollView,
         { style: { flex: 1 }, contentContainerStyle: { padding: 16, paddingBottom: 90 } },
         React.createElement(Panel),
