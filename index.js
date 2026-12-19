@@ -81,7 +81,7 @@
   }
 
   const latinDigits = (t) =>
-    String(t).replace(/[٠-٩]/g, (d) => "٠١٢٣٤٥٦٧٨٩".indexOf(d)).replace(/٫/g, ".");
+    String(t).replace(/[\u0660-\u0669]/g, (d) => "\u0660\u0661\u0662\u0663\u0664\u0665\u0666\u0667\u0668\u0669".indexOf(d)).replace(/\u066B/g, ".");
 
   function chanName(ch) {
     if (!ch) return "محادثة";
@@ -116,7 +116,8 @@
     "factCheck", "linkCheck", "setMarker", "goMarker", "timeBetween", "keywordAlerts",
     "userNote", "voiceDl", "copyFile", "readAll", "folders", "hideChat", "servers",
     "privacy", "silentTyping", "anonFiles", "hideAttach", "noBlocked", "platform",
-    "highlightOwn", "relNotify", "attachButtons", "statusButtons", "copyNote", "manager",
+    "highlightOwn", "relNotify", "attachButtons", "statusButtons", "copyNote",
+    "messagesTab", "manager",
   ];
   const TITLE = {
     firstMessage: "First Message", chatStats: "Chat Stats", chatBalance: "Chat Balance",
@@ -131,13 +132,14 @@
     highlightOwn: "HighlightOwnMessages", relNotify: "Relationship Notifier",
     attachButtons: "Attachment Buttons", statusButtons: "Status Buttons",
     copyNote: "Copy Note",
+    messagesTab: "Messages Tab",
     manager: "Feature Manager",
   };
   const TOGGLES = new Set([
     "privacy", "silentTyping", "anonFiles", "hideAttach", "noBlocked",
     "platform", "highlightOwn", "relNotify",
   ]);
-  const BACKGROUND = new Set(["attachButtons", "statusButtons", "copyNote"]);
+  const BACKGROUND = new Set(["attachButtons", "statusButtons", "copyNote", "messagesTab"]);
 
   const enabled = (id) => !storage.disabled?.[id];
   const setEnabled = (id, v) => { storage.disabled = { ...storage.disabled, [id]: !v }; };
@@ -571,12 +573,9 @@
       const target = isEl(v) ? v.props : v;
       if (!target || typeof target !== "object") return false;
       for (const k of Object.keys(target)) {
-        if (k === "children" && isEl(v) && !Array.isArray(target[k])) {
-          // عنصر واحد: ادخل داخله
-        }
         let c;
         try { c = target[k]; } catch (e) { continue; }
-        if (c && typeof c === "object" && !c.$$typeof_skip && walk(c, d + 1, path + "." + k, budget)) return true;
+        if (c && typeof c === "object" && walk(c, d + 1, path + "." + k, budget)) return true;
       }
       return false;
     };
@@ -589,6 +588,23 @@
         if (v && typeof v === "object") return true;
       }
       return false;
+    };
+
+    const hasPropsText = (props) => {
+      const b = { n: 80 };
+      const go = (v, d) => {
+        if (!v || d > 4 || b.n-- <= 0) return false;
+        if (typeof v === "string") return v === TXT;
+        if (typeof v !== "object") return false;
+        const t = isEl(v) ? v.props : v;
+        for (const k of Object.keys(t)) {
+          let c;
+          try { c = t[k]; } catch (e) { continue; }
+          if (go(c, d + 1)) return true;
+        }
+        return false;
+      };
+      return go(props, 0);
     };
 
     const handler = (args) => {
@@ -614,23 +630,6 @@
           args.splice(2 + i + 1, 0, noteRow(rest[i]));
         }
       } catch (e) {}
-    };
-
-    const hasPropsText = (props) => {
-      const b = { n: 80 };
-      const go = (v, d) => {
-        if (!v || d > 4 || b.n-- <= 0) return false;
-        if (typeof v === "string") return v === TXT;
-        if (typeof v !== "object") return false;
-        const t = isEl(v) ? v.props : v;
-        for (const k of Object.keys(t)) {
-          let c;
-          try { c = t[k]; } catch (e) { continue; }
-          if (go(c, d + 1)) return true;
-        }
-        return false;
-      };
-      return go(props, 0);
     };
 
     let hooked = false;
@@ -768,12 +767,12 @@
     const words = new Map();
     const emojis = new Map();
     const add = (map, key) => map.set(key, (map.get(key) ?? 0) + 1);
-    const emojiRe = /<a?:\w+:\d+>|[\u{1F1E6}-\u{1F1FF}]{2}|[\u{1F300}-\u{1FAFF}☀-➿]️?[\u{1F3FB}-\u{1F3FF}]?(‍[\u{1F300}-\u{1FAFF}☀-➿]️?[\u{1F3FB}-\u{1F3FF}]?)*/gu;
+    const emojiRe = /<a?:\w+:\d+>|[\u{1F1E6}-\u{1F1FF}]{2}|[\u{1F300}-\u{1FAFF}\u2600-\u27BF]\uFE0F?[\u{1F3FB}-\u{1F3FF}]?(\u200D[\u{1F300}-\u{1FAFF}\u2600-\u27BF]\uFE0F?[\u{1F3FB}-\u{1F3FF}]?)*/gu;
     for (const m of list) {
       let text = String(m.content ?? "").replace(/https?:\/\/\S+/g, " ");
       for (const e of text.match(emojiRe) ?? []) add(emojis, e.replace(/<a?(:\w+:)\d+>/, "$1"));
       text = text.replace(emojiRe, " ").replace(/<[@#][!&]?\d+>/g, " ");
-      for (const w of text.toLowerCase().split(/[^0-9a-z_ء-ٟٱ-ۓ]+/)) {
+      for (const w of text.toLowerCase().split(/[^0-9a-z_\u0621-\u065F\u0671-\u06D3]+/)) {
         if (w.length > 1) add(words, w);
       }
     }
@@ -927,7 +926,7 @@
   function findEquations(content) {
     const text = latinDigits(content ?? "")
       .replace(/https?:\/\/\S+|<a?:\w+:\d+>|<[@#t][^>]*>/g, " ")
-      .replace(/×/g, "*").replace(/÷/g, "/")
+      .replace(/\u00D7/g, "*").replace(/\u00F7/g, "/")
       .replace(/(\d)\s*[xX]\s*(?=\d)/g, "$1*")
       .replace(/(\d),(?=\d{3}\b)/g, "$1");
     const out = [];
@@ -1634,6 +1633,7 @@
         go("f", "Chat Folders (تنسيق المحادثات الخاصة)", "folders"),
         go("h", "Hide Chat (المحادثات المخفية)", "hidden"),
         go("s", "Server Organizer (تصنيف وترتيب السيرفرات)", "servers"),
+        item("tab", "افتح Messages Tab", openMessagesTab),
       ];
     }
 
@@ -1865,6 +1865,96 @@
     );
   }
 
+  // ===== Messages Tab: تبويب محادثاتك المنسوخة =====
+  function TabSheet() {
+    const [, tick] = React.useReducer((x) => x + 1, 0);
+    const [adding, setAdding] = React.useState(false);
+    const saved = storage.tabChats ?? [];
+    const ids = adding
+      ? allDMs().filter((id) => isDM(chanOf(id)) && !saved.includes(id))
+      : saved;
+    const close = () => { try { getSheets()?.hideActionSheet(); } catch (e) {} };
+
+    const rows = ids.map((id) =>
+      React.createElement(Item, {
+        key: id,
+        label: chanName(chanOf(id)),
+        sub: adding ? "اضغط للنسخ إلى التبويب" : "اضغط مطولاً للحذف من التبويب",
+        onPress: () => {
+          if (adding) {
+            storage.tabChats = [...saved, id];
+            toast("نُسخت إلى التبويب");
+            tick();
+          } else {
+            close();
+            openChannel(id);
+          }
+        },
+        onLongPress: adding ? undefined : () =>
+          ReactNative.Alert.alert(chanName(chanOf(id)), "حذف من التبويب؟", [
+            { text: "حذف", onPress: () => { storage.tabChats = saved.filter((x) => x !== id); tick(); } },
+            { text: "إلغاء", style: "cancel" },
+          ]),
+      })
+    );
+
+    return React.createElement(
+      View,
+      { style: { backgroundColor: isDark() ? "#1E1F22" : "#FFFFFF", paddingTop: 12, paddingBottom: 30, maxHeight: "80%" } },
+      React.createElement(Text, {
+        style: { color: fg(), fontSize: 20, fontWeight: "700", paddingHorizontal: 22, paddingBottom: 6 },
+      }, adding ? "اختر محادثة للنسخ" : "Messages Tab"),
+      React.createElement(
+        ReactNative.ScrollView, null,
+        ...rows,
+        !rows.length && React.createElement(Text, {
+          style: { color: "#80848E", padding: 22 },
+        }, adding ? "لا توجد محادثات أخرى" : "التبويب فارغ، اضغط «+» لنسخ محادثات إليه")
+      ),
+      React.createElement(Item, {
+        label: adding ? "← رجوع" : "+  نسخ محادثة إلى التبويب",
+        onPress: () => setAdding(!adding),
+      })
+    );
+  }
+
+  function openMessagesTab() {
+    try {
+      getSheets().openLazy(Promise.resolve({ default: TabSheet }), "MessagesTab", {});
+    } catch (e) {
+      console.log(e);
+      toast("تعذر فتح التبويب");
+    }
+  }
+
+  // يلفّ عنوان "Messages" الكبير في أعلى صفحة الرسائل فقط
+  function headerFeature() {
+    if (typeof React.createElement !== "function") return false;
+    let busy = false;
+    extraStops.push(
+      patcher.before("createElement", React, (args) => {
+        if (busy || !enabled("messagesTab")) return;
+        const type = args[0];
+        const props = args[1];
+        if (!props || props.children !== "Messages" || props.__tab) return;
+        if (type === Pressable || type === View || typeof type === "string") return;
+        // العنوان الكبير فقط: حجم الخط كبير أو variant يبدأ بـ heading
+        const flat = ReactNative.StyleSheet.flatten(props.style) ?? {};
+        const variant = String(props.variant ?? "");
+        const big = (flat.fontSize ?? 0) >= 18 || /heading|display/i.test(variant);
+        if (!big) return;
+        busy = true;
+        try {
+          const inner = React.createElement(type, { ...props, __tab: true });
+          return [Pressable, { onPress: openMessagesTab, hitSlop: 10 }, inner];
+        } finally {
+          busy = false;
+        }
+      })
+    );
+    return true;
+  }
+
   // ===== إضافة Toolkit Menu إلى قائمة الرسالة =====
   function firstMessageFeature() {
     const { findInReactTree } = vendetta.utils;
@@ -1931,6 +2021,7 @@
       [["hideChat", "folders"], dmFeature],
       [["servers"], guildFeature],
       [["copyNote"], profileMenuFeature],
+      [["messagesTab"], headerFeature],
       [[], menuFeature],
       [[], keywordFeature],
     ];
